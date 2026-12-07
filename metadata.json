@@ -1,0 +1,6 @@
+{
+  "name": "KlipCut Studio",
+  "description": "AI-powered video clipping studio that transforms long-form device uploads into viral short-form clips with smart reframing, kinetic captions, and MP4 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
