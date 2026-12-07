@@ -1,9 +1,41 @@
 const rawBase = (import.meta.env.VITE_API_URL as string | undefined)?.trim() || '';
 export const API_BASE_URL = rawBase.replace(/\/+$/, '');
 
+// Session Bearer token kept strictly in JS memory (never stored in localStorage/sessionStorage)
+let inMemoryAuthToken: string | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token && token.trim() ? token.trim() : null;
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
+  return headers;
+}
+
 export function apiUrl(path: string): string {
   if (!path) return API_BASE_URL || '';
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const mergedHeaders = new Headers(init.headers);
+  const authHdrs = getAuthHeaders();
+  for (const [k, v] of Object.entries(authHdrs)) {
+    if (!mergedHeaders.has(k)) {
+      mergedHeaders.set(k, v);
+    }
+  }
+  return fetch(apiUrl(path), {
+    ...init,
+    credentials: 'include',
+    headers: mergedHeaders,
+  });
 }

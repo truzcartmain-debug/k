@@ -1,4 +1,4 @@
-import { apiUrl } from './api';
+import { apiUrl, getAuthHeaders } from './api';
 
 const DOWNLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
 const DOWNLOAD_CONCURRENCY = 3;
@@ -30,6 +30,7 @@ export async function fetchBinaryInChunks(url: string, fallbackMime = 'video/mp4
     credentials: 'include',
     cache: 'no-store',
     headers: {
+      ...getAuthHeaders(),
       Range: `bytes=0-${DOWNLOAD_CHUNK_BYTES - 1}`,
     },
   });
@@ -93,6 +94,7 @@ export async function fetchBinaryInChunks(url: string, fallbackMime = 'video/mp4
         credentials: 'include',
         cache: 'no-store',
         headers: {
+          ...getAuthHeaders(),
           Range: `bytes=${task.start}-${task.end}`,
         },
       });

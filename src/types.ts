@@ -65,7 +65,13 @@ export type SfxId =
   | 'spongebob-fail'
   | 'bone-crack'
   | 'dry-fart'
-  | 'anime-ahh';
+  | 'anime-ahh'
+  | 'ding'
+  | 'boom'
+  | 'core';
+
+export type FlashColor = 'none' | 'green' | 'red';
+export type ImpactFlashMode = 'auto' | 'green' | 'red';
 
 export interface SfxCue {
   id: string;
@@ -73,6 +79,7 @@ export interface SfxCue {
   time: number; // absolute video timeline timestamp in seconds
   volume?: number; // 0.2 to 1.4
   reason?: string;
+  flashColor?: FlashColor;
 }
 
 export interface SplitRegionConfig {
@@ -117,6 +124,23 @@ export interface ScoreBreakdown {
   trend: number;
 }
 
+export type WatermarkPosition =
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right'
+  | 'center';
+
+export interface WatermarkConfig {
+  enabled: boolean;
+  type: 'text' | 'image';
+  text?: string;
+  imageDataUrl?: string;
+  position: WatermarkPosition;
+  opacity: number; // 0.1 to 1.0
+  scale: number; // 0.5 to 2.0
+}
+
 export interface ClipCandidate {
   id: string;
   title: string;
@@ -144,9 +168,11 @@ export interface ClipCandidate {
   beatPulse?: boolean;
   impactShake?: boolean;
   impactFlash?: boolean;
+  impactFlashMode?: ImpactFlashMode;
   endingEffect?: EndingEffect;
   endingEmoji?: string;
   pinnedTag?: string;
+  watermark?: WatermarkConfig;
   captionStyle: CaptionStyle;
   captionAnimation?: CaptionAnimation;
   captionMode?: CaptionMode;
@@ -227,3 +253,67 @@ export interface ExportRecord {
   sizeBytes: number;
   createdAt: string;
 }
+
+export interface ClipPresetSettings {
+  videoMode?: VideoMode;
+  aspectRatio: AspectRatio;
+  cropMode: CropMode;
+  focusX: number;
+  splitSource?: 'self' | 'project';
+  splitRatio?: number;
+  splitDivider?: boolean;
+  splitTopCrop?: SplitRegionConfig;
+  splitBottomCrop?: SplitRegionConfig;
+  colorGrade?: ColorGrade;
+  sharpness?: number;
+  ccBrightness?: number;
+  ccContrast?: number;
+  ccSaturation?: number;
+  beatPulse?: boolean;
+  impactShake?: boolean;
+  impactFlash?: boolean;
+  impactFlashMode?: ImpactFlashMode;
+  endingEffect?: EndingEffect;
+  endingEmoji?: string;
+  pinnedTag?: string;
+  watermark?: WatermarkConfig;
+  captionStyle: CaptionStyle;
+  captionAnimation?: CaptionAnimation;
+  captionMode?: CaptionMode;
+  captionOffset?: number;
+  captionPosition: CaptionPosition;
+  captionSize: CaptionSize;
+  subtitleLanguage?: SubtitleLanguage;
+  onScreenTextEnabled?: boolean;
+  onScreenTextStyle?: OnScreenTextStyle;
+  onScreenTextAnimation?: OnScreenTextAnimation;
+  onScreenTextPosition?: OnScreenTextPosition;
+  onScreenTextX?: number;
+  onScreenTextY?: number;
+  sfxEnabled?: boolean;
+  sfxVolume?: number;
+}
+
+export interface SavedClipPreset {
+  id: string;
+  name: string;
+  createdAt: string;
+  settings: ClipPresetSettings;
+}
+
+export interface AuthUser {
+  id: string;
+  name: string;
+  email: string;
+  createdAt: string;
+}
+
+export interface UserSavedData {
+  presets: SavedClipPreset[];
+  settings?: AnalysisSettings;
+  autoAnalyze?: boolean;
+  selectedUploadPresetId?: string;
+  updatedAt?: string;
+}
+
+

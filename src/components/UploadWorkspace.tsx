@@ -12,9 +12,18 @@ import {
   Mic,
   Tv,
 } from 'lucide-react';
-import { AnalysisSettings, AspectRatio, TargetDuration, VideoMode, VideoProject } from '../types';
+import {
+  AnalysisSettings,
+  AspectRatio,
+  AuthUser,
+  SavedClipPreset,
+  TargetDuration,
+  VideoMode,
+  VideoProject,
+} from '../types';
 import { formatBytes, formatDurationLabel } from '../utils/format';
 import { apiUrl } from '../lib/api';
+import { describePresetSettings } from '../lib/presets';
 
 interface UploadWorkspaceProps {
   projects: VideoProject[];
@@ -23,6 +32,11 @@ interface UploadWorkspaceProps {
   onSettingsChange: (next: AnalysisSettings) => void;
   autoAnalyze: boolean;
   onAutoAnalyzeChange: (next: boolean) => void;
+  savedPresets?: SavedClipPreset[];
+  selectedPresetId?: string;
+  onSelectPresetId?: (presetId: string) => void;
+  authUser?: AuthUser | null;
+  onOpenAuth?: () => void;
   onUploadFile: (file: File) => void;
   onLoadSample: () => void;
   onSelectProject: (project: VideoProject) => void;
@@ -42,6 +56,11 @@ export function UploadWorkspace({
   onSettingsChange,
   autoAnalyze,
   onAutoAnalyzeChange,
+  savedPresets = [],
+  selectedPresetId = '',
+  onSelectPresetId,
+  authUser = null,
+  onOpenAuth,
   onUploadFile,
   onLoadSample,
   onSelectProject,
@@ -477,6 +496,35 @@ export function UploadWorkspace({
               />
             </div>
 
+            {savedPresets.length > 0 && onSelectPresetId && (
+              <div>
+                <label
+                  htmlFor="upload-saved-preset"
+                  className="block text-xs font-medium text-zinc-600 mb-1.5"
+                >
+                  Apply Saved Studio Preset (Facecam, Text, Captions &amp; FX)
+                </label>
+                <select
+                  id="upload-saved-preset"
+                  value={selectedPresetId}
+                  onChange={(e) => onSelectPresetId(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
+                >
+                  <option value="">Default — No preset override</option>
+                  {savedPresets.map((preset) => (
+                    <option key={preset.id} value={preset.id}>
+                      {preset.name} ({describePresetSettings(preset.settings)})
+                    </option>
+                  ))}
+                </select>
+                {selectedPresetId && (
+                  <p className="text-[11px] text-zinc-500 mt-1">
+                    New clips created from this video will automatically use this preset.
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Clean Hairline Toggles */}
             <div className="divide-y divide-zinc-200 border border-zinc-200 rounded-lg bg-zinc-50/50">
               <label className="flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
@@ -543,9 +591,26 @@ export function UploadWorkspace({
             </div>
           </div>
 
-          <p className="text-xs text-zinc-500 border-t border-zinc-200 pt-3">
-            Fine-tune trim points, framing, captions, and on-screen text for any clip in Studio.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 border-t border-zinc-200 pt-3">
+            <span>
+              Fine-tune trim points, framing, captions, and on-screen text for any clip in Studio.
+            </span>
+            {authUser ? (
+              <span className="font-medium text-emerald-700">
+                Signed in as {authUser.name} · Settings saved
+              </span>
+            ) : (
+              onOpenAuth && (
+                <button
+                  type="button"
+                  onClick={onOpenAuth}
+                  className="font-semibold text-zinc-900 underline underline-offset-2 hover:text-zinc-700 cursor-pointer"
+                >
+                  Sign in to save your presets &amp; defaults
+                </button>
+              )
+            )}
+          </div>
         </div>
       </section>
 

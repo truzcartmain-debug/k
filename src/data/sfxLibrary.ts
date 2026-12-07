@@ -5,9 +5,38 @@ export interface SfxAsset {
   label: string;
   vibe: string;
   url: string;
+  defaultFlash?: 'green' | 'red';
 }
 
 export const SFX_CATALOG: SfxAsset[] = [
+  {
+    id: 'ding',
+    label: 'Ding (Green Flash)',
+    vibe: 'Correct answer, win, clean W, green flash trigger',
+    url: '/assets/aistudio/ding-sound-effect.mp3',
+    defaultFlash: 'green',
+  },
+  {
+    id: 'boom',
+    label: 'Boom (Red Flash)',
+    vibe: 'Heavy sub-bass drop, L moment, red flash impact',
+    url: '/assets/aistudio/boom-sound-effect.mp3',
+    defaultFlash: 'red',
+  },
+  {
+    id: 'bone-crack',
+    label: 'Crack (Red Flash)',
+    vibe: 'Hard hit, oof impact, bone crack red flash',
+    url: '/assets/aistudio/bone-crack__1__9b3ba8bb.mp3',
+    defaultFlash: 'red',
+  },
+  {
+    id: 'core',
+    label: 'Core (Red Flash)',
+    vibe: 'Deep core impact hit, dark glitch drop, red flash',
+    url: '/assets/aistudio/core-sound-effect.mp3',
+    defaultFlash: 'red',
+  },
   {
     id: 'shocked',
     label: 'Shocked Boom',
@@ -55,12 +84,6 @@ export const SFX_CATALOG: SfxAsset[] = [
     label: 'Fail Trombone',
     vibe: 'Wasted / sad womp-womp, anticlimactic loss',
     url: '/assets/aistudio/spongebob-fail__1__7a21ade9.mp3',
-  },
-  {
-    id: 'bone-crack',
-    label: 'Bone Crack',
-    vibe: 'Hard hit, oof impact, physical crash',
-    url: '/assets/aistudio/bone-crack__1__9b3ba8bb.mp3',
   },
   {
     id: 'dry-fart',

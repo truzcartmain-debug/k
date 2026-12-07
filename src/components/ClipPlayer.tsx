@@ -895,6 +895,18 @@ export function ClipPlayer({
     return pulseTimes.findIndex((pt) => relCurrent >= pt && relCurrent <= pt + 0.24);
   }, [clip.beatPulse, clip.impactShake, clip.impactFlash, pulseTimes, relCurrent]);
 
+  const activeCueFlash = useMemo(() => {
+    if (clip.sfxEnabled === false || !Array.isArray(clip.sfxCues)) return null;
+    return (
+      clip.sfxCues.find(
+        (c) =>
+          (c.flashColor === 'green' || c.flashColor === 'red') &&
+          liveTime >= c.time - 0.02 &&
+          liveTime <= c.time + 0.28
+      ) || null
+    );
+  }, [clip.sfxEnabled, clip.sfxCues, liveTime]);
+
   const isEndingFxActive =
     Boolean(clip.endingEffect && clip.endingEffect !== 'none') &&
     clipDuration >= 2.2 &&
@@ -933,8 +945,8 @@ export function ClipPlayer({
     sharpVal > 0
       ? `contrast(${(1 + (sharpVal / 100) * 0.12).toFixed(2)}) saturate(${(1 + (sharpVal / 100) * 0.08).toFixed(2)})`
       : '';
-  const impactFlashCss =
-    clip.impactFlash && activePulseIdx >= 0 ? 'blur(1.2px) brightness(1.16) saturate(1.22)' : '';
+  const hasFlashNow = Boolean(activeCueFlash) || Boolean(clip.impactFlash && activePulseIdx >= 0);
+  const impactFlashCss = hasFlashNow ? 'blur(1.2px) brightness(1.18) saturate(1.24)' : '';
   const combinedNormalFilter =
     [presetFilterCss, ccAdjustCss, sharpFilterCss, impactFlashCss].filter(Boolean).join(' ') ||
     'none';
@@ -1163,16 +1175,33 @@ export function ClipPlayer({
             </div>
           )}
 
-          {/* Rage / Impact Flash Overlay (Gold + Crimson Glow Pulse on Beats) */}
-          {clip.impactFlash && activePulseIdx >= 0 && !isEndingFxActive && (
+          {/* Cue-Synced Green / Red Flash Overlay (Ding = Green, Boom/Crack/Core = Red) */}
+          {activeCueFlash && !isEndingFxActive && (
             <div
-              key={`flash_${activePulseIdx}`}
+              key={`cue_flash_${activeCueFlash.id}_${activeCueFlash.flashColor}`}
               aria-hidden="true"
               style={{
                 background:
-                  activePulseIdx % 2 === 0
-                    ? 'radial-gradient(circle at 50% 42%, rgba(255,212,71,0.44) 0%, rgba(249,115,22,0.22) 55%, transparent 86%)'
-                    : 'radial-gradient(circle at 50% 42%, rgba(248,113,113,0.44) 0%, rgba(220,38,38,0.24) 55%, transparent 86%)',
+                  activeCueFlash.flashColor === 'green'
+                    ? 'radial-gradient(circle at 50% 45%, rgba(74,222,128,0.62) 0%, rgba(34,197,94,0.36) 58%, rgba(22,163,74,0.20) 100%)'
+                    : 'radial-gradient(circle at 50% 45%, rgba(248,113,113,0.64) 0%, rgba(239,68,68,0.38) 58%, rgba(185,28,28,0.22) 100%)',
+              }}
+              className="absolute inset-0 z-15 pointer-events-none mix-blend-screen animate-klip-rage-flash"
+            />
+          )}
+
+          {/* Rage / Impact Flash Overlay (Auto Gold+Crimson, Green, or Red Pulse on Beats) */}
+          {!activeCueFlash && clip.impactFlash && activePulseIdx >= 0 && !isEndingFxActive && (
+            <div
+              key={`flash_${activePulseIdx}_${clip.impactFlashMode || 'auto'}`}
+              aria-hidden="true"
+              style={{
+                background:
+                  clip.impactFlashMode === 'green'
+                    ? 'radial-gradient(circle at 50% 42%, rgba(74,222,128,0.56) 0%, rgba(34,197,94,0.32) 55%, rgba(22,163,74,0.16) 90%)'
+                    : clip.impactFlashMode === 'red' || activePulseIdx % 2 !== 0
+                    ? 'radial-gradient(circle at 50% 42%, rgba(248,113,113,0.58) 0%, rgba(239,68,68,0.34) 55%, rgba(185,28,28,0.18) 90%)'
+                    : 'radial-gradient(circle at 50% 42%, rgba(255,212,71,0.44) 0%, rgba(249,115,22,0.22) 55%, transparent 86%)',
               }}
               className="absolute inset-0 z-15 pointer-events-none mix-blend-screen animate-klip-rage-flash"
             />
@@ -1205,6 +1234,52 @@ export function ClipPlayer({
               </span>
             </div>
           )}
+
+          {/* Watermark / Brand Logo Overlay */}
+          {clip.watermark?.enabled &&
+            ((clip.watermark.type === 'image' && clip.watermark.imageDataUrl) ||
+              (clip.watermark.type === 'text' && clip.watermark.text?.trim())) && (() => {
+              const wm = clip.watermark!;
+              const posClass =
+                wm.position === 'top-left'
+                  ? 'top-[4.5%] left-[4.5%]'
+                  : wm.position === 'top-right'
+                  ? 'top-[4.5%] right-[4.5%]'
+                  : wm.position === 'bottom-left'
+                  ? 'bottom-[4.5%] left-[4.5%]'
+                  : wm.position === 'center'
+                  ? 'top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2'
+                  : 'bottom-[4.5%] right-[4.5%]';
+              const wmOpacity = Math.max(0.1, Math.min(1, wm.opacity ?? 0.75));
+              const wmScale = Math.max(0.5, Math.min(2, wm.scale ?? 1));
+              return (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    opacity: wmOpacity,
+                    ...(wm.type === 'image'
+                      ? { width: `${Math.min(72, Math.max(8, 18 * wmScale))}%` }
+                      : {}),
+                  }}
+                  className={`absolute z-20 pointer-events-none select-none ${posClass}`}
+                >
+                  {wm.type === 'image' && wm.imageDataUrl ? (
+                    <img
+                      src={wm.imageDataUrl}
+                      alt=""
+                      className="w-full h-auto object-contain drop-shadow-[0_2px_6px_rgba(0,0,0,0.45)]"
+                    />
+                  ) : (
+                    <span
+                      style={{ fontSize: `${Math.round(13 * wmScale)}px` }}
+                      className="font-display font-bold tracking-tight text-white whitespace-nowrap [text-shadow:0_1px_4px_rgba(0,0,0,0.9),0_0_2px_rgba(0,0,0,0.95)]"
+                    >
+                      {wm.text?.trim()}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
 
           {/* Viral Ending Stamp + Emoji */}
           {isEndingFxActive && clip.endingEffect && clip.endingEffect !== 'none' && (

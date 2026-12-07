@@ -1,13 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
+  Bookmark,
   Check,
+  ChevronDown,
+  ChevronUp,
   Columns2,
   Copy,
   Crop,
   Download,
   FileText,
   Film,
+  Image as ImageIcon,
   Mic,
   Play,
   Plus,
@@ -26,6 +30,7 @@ import {
   AiRewriteOption,
   AiRewriteTone,
   AspectRatio,
+  AuthUser,
   CaptionAnimation,
   CaptionBeat,
   CaptionMode,
@@ -38,11 +43,14 @@ import {
   EndingEffect,
   ExportQuality,
   ExportRecord,
+  FlashColor,
+  ImpactFlashMode,
   OnScreenTextAiMode,
   OnScreenTextAnimation,
   OnScreenTextItem,
   OnScreenTextPosition,
   OnScreenTextStyle,
+  SavedClipPreset,
   SfxCue,
   SfxId,
   SfxIntensity,
@@ -50,6 +58,8 @@ import {
   SubtitleLanguage,
   VideoMode,
   VideoProject,
+  WatermarkConfig,
+  WatermarkPosition,
 } from '../types';
 import {
   downloadSrtFile,
@@ -63,6 +73,7 @@ import { ClipPlayer } from './ClipPlayer';
 import { AreaCropModal } from './AreaCropModal';
 import { apiUrl } from '../lib/api';
 import { downloadExportFile } from '../lib/download';
+import { describePresetSettings } from '../lib/presets';
 import { SFX_BY_ID, SFX_CATALOG } from '../data/sfxLibrary';
 
 interface StudioWorkspaceProps {
@@ -71,6 +82,18 @@ interface StudioWorkspaceProps {
   selectedClipId: string | null;
   onSelectClip: (clipId: string) => void;
   onUpdateClip: (clipId: string, patch: Partial<ClipCandidate>) => void;
+  onApplyWatermarkToAll?: (watermark: WatermarkConfig | undefined) => void;
+  authUser?: AuthUser | null;
+  onOpenAuth?: () => void;
+  savedPresets?: SavedClipPreset[];
+  onSavePreset?: (
+    name: string,
+    clip: ClipCandidate,
+    mode: VideoMode
+  ) => Promise<SavedClipPreset | null>;
+  onApplyPresetToClip?: (clipId: string, preset: SavedClipPreset) => void;
+  onApplyPresetToAllClips?: (preset: SavedClipPreset) => void;
+  onDeletePreset?: (presetId: string) => void;
   onCreateCustomClip: (startTime: number, endTime: number) => void;
   onDuplicateClip: (clip: ClipCandidate) => void;
   onDeleteClip: (clipId: string) => void;
@@ -110,12 +133,57 @@ interface StudioWorkspaceProps {
   reanalyzing: boolean;
 }
 
+function resizeWatermarkImageToPng(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) {
+        reject(new Error('Empty image file.'));
+        return;
+      }
+      const img = new Image();
+      img.onerror = () => reject(new Error('Unsupported or corrupted image format.'));
+      img.onload = () => {
+        const maxDim = 640;
+        const w = img.naturalWidth || 320;
+        const h = img.naturalHeight || 320;
+        const ratio = Math.min(1, maxDim / Math.max(w, h));
+        const outW = Math.max(16, Math.round(w * ratio));
+        const outH = Math.max(16, Math.round(h * ratio));
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(dataUrl);
+          return;
+        }
+        ctx.clearRect(0, 0, outW, outH);
+        ctx.drawImage(img, 0, 0, outW, outH);
+        resolve(canvas.toDataURL('image/png'));
+      };
+      img.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function StudioWorkspace({
   project,
   allProjects = [],
   selectedClipId,
   onSelectClip,
   onUpdateClip,
+  onApplyWatermarkToAll,
+  authUser = null,
+  onOpenAuth,
+  savedPresets = [],
+  onSavePreset,
+  onApplyPresetToClip,
+  onApplyPresetToAllClips,
+  onDeletePreset,
   onCreateCustomClip,
   onDuplicateClip,
   onDeleteClip,
@@ -163,6 +231,10 @@ export function StudioWorkspace({
   const [isRegeneratingAll, setIsRegeneratingAll] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const subtitleUploadInputRef = useRef<HTMLInputElement | null>(null);
+  const watermarkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [watermarkDragOver, setWatermarkDragOver] = useState(false);
+  const [watermarkAppliedNote, setWatermarkAppliedNote] = useState(false);
+  const [watermarkError, setWatermarkError] = useState<string | null>(null);
   const lastCaptionStyleRef = useRef<Record<string, CaptionStyle>>({});
   const [lastExported, setLastExported] = useState<ExportRecord | null>(null);
   const [subtitleUploadTiming, setSubtitleUploadTiming] = useState<SubtitleUploadTimingMode>('auto');
@@ -177,6 +249,10 @@ export function StudioWorkspace({
   const [aiRewriteTone, setAiRewriteTone] = useState<AiRewriteTone>('viral');
   const [isAiRewriting, setIsAiRewriting] = useState(false);
   const [aiRewriteOptions, setAiRewriteOptions] = useState<AiRewriteOption[]>([]);
+  const [presetsOpen, setPresetsOpen] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const [isSavingPreset, setIsSavingPreset] = useState(false);
+  const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
 
   const sortedClips = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -423,7 +499,7 @@ export function StudioWorkspace({
     }
   };
 
-  const addSfxAtPlayhead = (sfxId: SfxId) => {
+  const addSfxAtPlayhead = (sfxId: SfxId, explicitFlash?: FlashColor) => {
     if (!activeClip) return;
     previewSfx(sfxId);
     const t = Number(
@@ -432,11 +508,14 @@ export function StudioWorkspace({
         Math.min(activeClip.endTime - 0.1, currentTime || activeClip.startTime + 0.5)
       ).toFixed(2)
     );
+    const resolvedFlash: FlashColor | undefined =
+      explicitFlash ?? SFX_BY_ID[sfxId]?.defaultFlash;
     const nextCue: SfxCue = {
       id: `sfx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
       sfxId,
       time: t,
-      volume: 0.9,
+      volume: 0.95,
+      ...(resolvedFlash && resolvedFlash !== 'none' ? { flashColor: resolvedFlash } : {}),
     };
     const nextList = [...(activeClip.sfxCues || []), nextCue].sort((a, b) => a.time - b.time);
     onUpdateClip(activeClip.id, { sfxEnabled: true, sfxCues: nextList });
@@ -1028,6 +1107,181 @@ export function StudioWorkspace({
               </div>
             );
           })()}
+
+          {/* Saved Setup Presets (Facecam, Text, Captions, Color, Watermark, SFX) */}
+          <div className="rounded-lg border border-zinc-200 bg-zinc-50 overflow-hidden">
+            <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={() => setPresetsOpen((v) => !v)}
+                className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-900 hover:text-zinc-950 cursor-pointer min-w-0"
+              >
+                <Bookmark className="w-3.5 h-3.5 text-zinc-700 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  Saved Presets{savedPresets.length > 0 ? ` (${savedPresets.length})` : ''}
+                </span>
+                {presetsOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {presetFeedback && (
+                  <span className="text-[10px] font-semibold text-emerald-700">
+                    {presetFeedback}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!presetsOpen) setPresetsOpen(true);
+                  }}
+                  className="px-2 py-0.5 rounded border border-zinc-300 bg-white hover:bg-zinc-100 text-[10px] font-semibold text-zinc-900 cursor-pointer whitespace-nowrap"
+                >
+                  Save / Apply
+                </button>
+              </div>
+            </div>
+
+            {presetsOpen && (
+              <div className="border-t border-zinc-200 bg-white p-2.5 space-y-2.5">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={presetNameInput}
+                      onChange={(e) => setPresetNameInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !isSavingPreset && onSavePreset) {
+                          e.preventDefault();
+                          const fallbackName = `${
+                            activeClip.cropMode === 'split' || videoMode === 'streamer'
+                              ? 'Facecam Setup'
+                              : 'Clip Setup'
+                          } #${savedPresets.length + 1}`;
+                          const finalName = presetNameInput.trim() || fallbackName;
+                          setIsSavingPreset(true);
+                          onSavePreset(finalName, activeClip, videoMode)
+                            .then(() => {
+                              setPresetNameInput('');
+                              setPresetFeedback('Saved!');
+                              window.setTimeout(() => setPresetFeedback(null), 2200);
+                            })
+                            .finally(() => setIsSavingPreset(false));
+                        }
+                      }}
+                      placeholder={`Name (e.g. ${
+                        activeClip.cropMode === 'split' ? 'My Facecam Setup' : 'My Reels Style'
+                      })`}
+                      className="flex-1 min-w-0 rounded border border-zinc-200 bg-zinc-50 px-2 py-1 text-[11px] text-zinc-950 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950 focus:bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={isSavingPreset || !onSavePreset}
+                      onClick={async () => {
+                        if (!onSavePreset || isSavingPreset) return;
+                        const fallbackName = `${
+                          activeClip.cropMode === 'split' || videoMode === 'streamer'
+                            ? 'Facecam Setup'
+                            : 'Clip Setup'
+                        } #${savedPresets.length + 1}`;
+                        const finalName = presetNameInput.trim() || fallbackName;
+                        setIsSavingPreset(true);
+                        try {
+                          await onSavePreset(finalName, activeClip, videoMode);
+                          setPresetNameInput('');
+                          setPresetFeedback('Saved!');
+                          window.setTimeout(() => setPresetFeedback(null), 2200);
+                        } finally {
+                          setIsSavingPreset(false);
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded bg-zinc-950 hover:bg-zinc-800 text-white text-[10px] font-semibold cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      {isSavingPreset ? 'Saving...' : 'Save Current'}
+                    </button>
+                  </div>
+                  <p className="text-[10px] text-zinc-500 leading-snug">
+                    Saves facecam crop, text style &amp; position, captions, color/FX, watermark &amp; SFX settings for any clip or new video.
+                  </p>
+                  {authUser ? (
+                    <p className="text-[10px] font-medium text-emerald-700">
+                      Signed in as {authUser.name} · Synced to your account
+                    </p>
+                  ) : (
+                    onOpenAuth && (
+                      <button
+                        type="button"
+                        onClick={onOpenAuth}
+                        className="text-[10px] font-semibold text-zinc-900 underline underline-offset-2 hover:text-zinc-700 cursor-pointer"
+                      >
+                        Sign in to save presets &amp; settings to your account
+                      </button>
+                    )
+                  )}
+                </div>
+
+                {savedPresets.length === 0 ? (
+                  <div className="rounded border border-dashed border-zinc-200 bg-zinc-50 px-2.5 py-2 text-[10px] text-zinc-500 text-center">
+                    No presets saved yet. Adjust your facecam, text, and captions, then click Save Current.
+                  </div>
+                ) : (
+                  <div className="max-h-44 overflow-y-auto divide-y divide-zinc-200 border border-zinc-200 rounded-md">
+                    {savedPresets.map((preset) => (
+                      <div key={preset.id} className="p-2 space-y-1.5 hover:bg-zinc-50">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-[11px] font-semibold text-zinc-950 truncate">
+                              {preset.name}
+                            </p>
+                            <p className="text-[10px] text-zinc-500 truncate">
+                              {describePresetSettings(preset.settings)}
+                            </p>
+                          </div>
+                          {onDeletePreset && (
+                            <button
+                              type="button"
+                              aria-label={`Delete preset ${preset.name}`}
+                              onClick={() => onDeletePreset(preset.id)}
+                              className="p-1 rounded text-zinc-400 hover:text-red-600 hover:bg-red-50 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onApplyPresetToClip?.(activeClip.id, preset);
+                              setPresetFeedback('Applied to clip');
+                              window.setTimeout(() => setPresetFeedback(null), 2000);
+                            }}
+                            className="py-1 px-2 rounded border border-zinc-300 bg-white hover:bg-zinc-100 text-[10px] font-semibold text-zinc-900 cursor-pointer whitespace-nowrap"
+                          >
+                            Apply to Clip
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onApplyPresetToAllClips?.(preset);
+                              setPresetFeedback('Applied to all');
+                              window.setTimeout(() => setPresetFeedback(null), 2000);
+                            }}
+                            className="py-1 px-2 rounded bg-zinc-950 hover:bg-zinc-800 text-[10px] font-semibold text-white cursor-pointer whitespace-nowrap"
+                          >
+                            Apply to All ({project.clips.length})
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Inspector Body */}
@@ -1563,6 +1817,35 @@ export function StudioWorkspace({
                   </button>
                 </div>
 
+                {activeClip.impactFlash && (
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        { id: 'auto', label: 'Auto Gold/Red' },
+                        { id: 'green', label: 'Green Flash' },
+                        { id: 'red', label: 'Red Flash' },
+                      ] as Array<{ id: ImpactFlashMode; label: string }>
+                    ).map((fm) => (
+                      <button
+                        key={fm.id}
+                        type="button"
+                        onClick={() => onUpdateClip(activeClip.id, { impactFlashMode: fm.id })}
+                        className={`py-1.5 px-1.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer border whitespace-nowrap ${
+                          (activeClip.impactFlashMode || 'auto') === fm.id
+                            ? fm.id === 'green'
+                              ? 'bg-emerald-600 text-white border-emerald-600'
+                              : fm.id === 'red'
+                              ? 'bg-red-600 text-white border-red-600'
+                              : 'bg-zinc-950 text-white border-zinc-950'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                        }`}
+                      >
+                        {fm.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {/* Game / Streamer Tag */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between">
@@ -1856,13 +2139,88 @@ export function StudioWorkspace({
                               </button>
                             </div>
                           </div>
+
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <span className="text-zinc-500">Screen flash</span>
+                            <div className="grid grid-cols-3 gap-1">
+                              {(
+                                [
+                                  { id: 'none', label: 'None' },
+                                  { id: 'green', label: 'Green' },
+                                  { id: 'red', label: 'Red' },
+                                ] as Array<{ id: FlashColor; label: string }>
+                              ).map((fc) => {
+                                const activeFc = cue.flashColor || 'none';
+                                return (
+                                  <button
+                                    key={fc.id}
+                                    type="button"
+                                    onClick={() => updateSfxCue(cue.id, { flashColor: fc.id })}
+                                    className={`px-2 py-0.5 rounded font-semibold border cursor-pointer transition-colors ${
+                                      activeFc === fc.id
+                                        ? fc.id === 'green'
+                                          ? 'bg-emerald-600 text-white border-emerald-600'
+                                          : fc.id === 'red'
+                                          ? 'bg-red-600 text-white border-red-600'
+                                          : 'bg-zinc-950 text-white border-zinc-950'
+                                        : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-400'
+                                    }`}
+                                  >
+                                    {fc.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
                         </div>
                       ))}
                     </div>
                   </div>
                 )}
 
-                {/* 11-Sound Quick Drop & Audition Board */}
+                {/* Quick Flash + Sound Combos (Add at Playhead) */}
+                <div className="space-y-1.5 pt-3 border-t border-zinc-200">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-600">
+                    <span className="font-semibold text-zinc-800">Flash + Sound Combos</span>
+                    <span className="text-[10px] text-zinc-500">Drops at playhead</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => addSfxAtPlayhead('ding', 'green')}
+                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                      <span className="truncate">Green + Ding</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addSfxAtPlayhead('boom', 'red')}
+                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-950 text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" />
+                      <span className="truncate">Red + Boom</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addSfxAtPlayhead('bone-crack', 'red')}
+                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-950 text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" />
+                      <span className="truncate">Red + Crack</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => addSfxAtPlayhead('core', 'red')}
+                      className="flex items-center gap-1.5 px-2.5 py-2 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 text-red-950 text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <span className="w-2 h-2 rounded-full bg-red-500 shrink-0" />
+                      <span className="truncate">Red + Core</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick Drop & Audition Soundboard */}
                 <div className="space-y-1.5 pt-3 border-t border-zinc-200">
                   <div className="flex items-center justify-between text-[11px] text-zinc-500">
                     <span>Soundboard (add at playhead)</span>
@@ -2908,6 +3266,35 @@ export function StudioWorkspace({
                       Rage Flash
                     </button>
                   </div>
+
+                  {activeClip.impactFlash && (
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: 'auto', label: 'Auto Gold/Red' },
+                          { id: 'green', label: 'Green Flash' },
+                          { id: 'red', label: 'Red Flash' },
+                        ] as Array<{ id: ImpactFlashMode; label: string }>
+                      ).map((fm) => (
+                        <button
+                          key={fm.id}
+                          type="button"
+                          onClick={() => onUpdateClip(activeClip.id, { impactFlashMode: fm.id })}
+                          className={`py-1.5 px-1.5 rounded-lg text-[10px] font-semibold transition-colors cursor-pointer border whitespace-nowrap ${
+                            (activeClip.impactFlashMode || 'auto') === fm.id
+                              ? fm.id === 'green'
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : fm.id === 'red'
+                                ? 'bg-red-600 text-white border-red-600'
+                                : 'bg-zinc-950 text-white border-zinc-950'
+                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                          }`}
+                        >
+                          {fm.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {/* Pinned Bottom Tag */}
@@ -2995,6 +3382,280 @@ export function StudioWorkspace({
                   )}
                 </div>
               </div>
+
+              {/* Watermark / Brand Logo */}
+              {(() => {
+                const wm: WatermarkConfig = activeClip.watermark || {
+                  enabled: false,
+                  type: 'image',
+                  text: '',
+                  position: 'bottom-right',
+                  opacity: 0.75,
+                  scale: 1,
+                };
+                const updateWm = (patch: Partial<WatermarkConfig>) => {
+                  onUpdateClip(activeClip.id, {
+                    watermark: {
+                      ...wm,
+                      ...patch,
+                    },
+                  });
+                };
+                const handleWatermarkFile = async (file: File | undefined) => {
+                  if (!file) return;
+                  if (!file.type.startsWith('image/')) {
+                    setWatermarkError('Please drop a PNG, JPG, WebP, or SVG image.');
+                    return;
+                  }
+                  setWatermarkError(null);
+                  try {
+                    const pngDataUrl = await resizeWatermarkImageToPng(file);
+                    updateWm({
+                      enabled: true,
+                      type: 'image',
+                      imageDataUrl: pngDataUrl,
+                    });
+                  } catch (err) {
+                    setWatermarkError(
+                      err instanceof Error ? err.message : 'Could not load watermark image.'
+                    );
+                  }
+                };
+                return (
+                  <div className="space-y-3 pt-4 border-t border-zinc-200">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-950">
+                        <ImageIcon className="w-3.5 h-3.5 text-zinc-950" aria-hidden="true" />
+                        <span>Watermark / Brand Logo</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => updateWm({ enabled: !wm.enabled })}
+                        className={`px-2.5 py-0.5 rounded text-[11px] font-semibold cursor-pointer border ${
+                          wm.enabled
+                            ? 'bg-zinc-950 text-white border-zinc-950'
+                            : 'bg-white border-zinc-200 text-zinc-600'
+                        }`}
+                      >
+                        {wm.enabled ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+
+                    {/* Type Switcher */}
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(
+                        [
+                          { id: 'image', label: 'Logo Image' },
+                          { id: 'text', label: 'Text Handle' },
+                        ] as const
+                      ).map((tOpt) => (
+                        <button
+                          key={tOpt.id}
+                          type="button"
+                          onClick={() => updateWm({ type: tOpt.id, enabled: true })}
+                          className={`py-1.5 px-2 rounded-lg text-[11px] font-medium transition-colors cursor-pointer border ${
+                            wm.type === tOpt.id
+                              ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                              : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                          }`}
+                        >
+                          {tOpt.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {wm.type === 'image' ? (
+                      <div className="space-y-2">
+                        <input
+                          ref={watermarkFileInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                          className="hidden"
+                          onChange={(e) => {
+                            void handleWatermarkFile(e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                        />
+                        <div
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            setWatermarkDragOver(true);
+                          }}
+                          onDragLeave={() => setWatermarkDragOver(false)}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setWatermarkDragOver(false);
+                            void handleWatermarkFile(e.dataTransfer.files?.[0]);
+                          }}
+                          onClick={() => watermarkFileInputRef.current?.click()}
+                          role="button"
+                          tabIndex={0}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              watermarkFileInputRef.current?.click();
+                            }
+                          }}
+                          className={`rounded-lg border border-dashed p-3 text-center cursor-pointer transition-colors ${
+                            watermarkDragOver
+                              ? 'border-zinc-950 bg-zinc-100'
+                              : 'border-zinc-300 bg-zinc-50 hover:border-zinc-500'
+                          }`}
+                        >
+                          {wm.imageDataUrl ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-10 h-10 rounded bg-zinc-900/90 p-1 flex items-center justify-center shrink-0">
+                                  <img
+                                    src={wm.imageDataUrl}
+                                    alt="Watermark preview"
+                                    className="max-w-full max-h-full object-contain"
+                                  />
+                                </div>
+                                <div className="text-left min-w-0">
+                                  <p className="text-[11px] font-semibold text-zinc-900 truncate">
+                                    Logo uploaded
+                                  </p>
+                                  <p className="text-[10px] text-zinc-500">
+                                    Drop new image or click to replace
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  updateWm({ imageDataUrl: undefined, enabled: false });
+                                }}
+                                className="px-2 py-1 rounded text-[10px] font-medium text-zinc-600 hover:text-red-600 hover:bg-white border border-zinc-200 cursor-pointer shrink-0"
+                              >
+                                Remove
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex flex-col items-center gap-1 py-1">
+                              <Upload className="w-4 h-4 text-zinc-500" aria-hidden="true" />
+                              <p className="text-[11px] font-medium text-zinc-800">
+                                Drop logo image here or click to upload
+                              </p>
+                              <p className="text-[10px] text-zinc-500">
+                                Transparent PNG, JPG, WebP, or SVG
+                              </p>
+                            </div>
+                          )}
+                        </div>
+                        {watermarkError && (
+                          <p className="text-[11px] text-red-600">{watermarkError}</p>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <input
+                          type="text"
+                          maxLength={40}
+                          aria-label="Watermark text"
+                          value={wm.text || ''}
+                          onChange={(e) =>
+                            updateWm({
+                              text: e.target.value,
+                              enabled: e.target.value.trim().length > 0 ? true : wm.enabled,
+                            })
+                          }
+                          placeholder="e.g. @yourchannel or BrandName"
+                          className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-950 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950"
+                        />
+                      </div>
+                    )}
+
+                    {/* Position Presets */}
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-medium text-zinc-600">
+                        Position
+                      </label>
+                      <div className="grid grid-cols-5 gap-1">
+                        {(
+                          [
+                            { id: 'top-left', label: 'Top L' },
+                            { id: 'top-right', label: 'Top R' },
+                            { id: 'bottom-left', label: 'Bot L' },
+                            { id: 'bottom-right', label: 'Bot R' },
+                            { id: 'center', label: 'Center' },
+                          ] as Array<{ id: WatermarkPosition; label: string }>
+                        ).map((pos) => (
+                          <button
+                            key={pos.id}
+                            type="button"
+                            onClick={() => updateWm({ position: pos.id })}
+                            className={`py-1.5 px-1 rounded text-[10px] font-medium transition-colors cursor-pointer border whitespace-nowrap ${
+                              wm.position === pos.id
+                                ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                                : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                            }`}
+                          >
+                            {pos.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {/* Size & Opacity Sliders */}
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-zinc-600">Size</span>
+                          <span className="font-mono font-semibold text-zinc-950 tabular-nums">
+                            {Math.round((wm.scale ?? 1) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Watermark size"
+                          min={0.5}
+                          max={2}
+                          step={0.05}
+                          value={wm.scale ?? 1}
+                          onChange={(e) => updateWm({ scale: Number(e.target.value) })}
+                          className="w-full accent-zinc-950 cursor-pointer"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-zinc-600">Opacity</span>
+                          <span className="font-mono font-semibold text-zinc-950 tabular-nums">
+                            {Math.round((wm.opacity ?? 0.75) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          aria-label="Watermark opacity"
+                          min={0.1}
+                          max={1}
+                          step={0.05}
+                          value={wm.opacity ?? 0.75}
+                          onChange={(e) => updateWm({ opacity: Number(e.target.value) })}
+                          className="w-full accent-zinc-950 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    {onApplyWatermarkToAll && project.clips.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onApplyWatermarkToAll(wm);
+                          setWatermarkAppliedNote(true);
+                          window.setTimeout(() => setWatermarkAppliedNote(false), 1800);
+                        }}
+                        className="w-full py-1.5 px-2.5 rounded-lg bg-zinc-100 hover:bg-zinc-200 text-zinc-900 text-[11px] font-semibold transition-colors cursor-pointer border border-zinc-200"
+                      >
+                        {watermarkAppliedNote
+                          ? 'Applied to all clips!'
+                          : `Apply Watermark to All ${project.clips.length} Clips`}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
             </>
           )}
 

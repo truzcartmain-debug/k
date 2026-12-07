@@ -55,6 +55,12 @@ const WORK_DIR = path.join(WORK_ROOT, "work");
 const EXPORT_DIR = path.join(WORK_ROOT, "exports");
 const PROJECTS_DB_PATH = path.join(WORK_ROOT, "projects.json");
 const EXPORTS_DB_PATH = path.join(WORK_ROOT, "exports.json");
+const PRESETS_DB_PATH = path.join(WORK_ROOT, "presets.json");
+const USERS_DB_PATH = path.join(WORK_ROOT, "users.json");
+const USER_DATA_DB_PATH = path.join(WORK_ROOT, "user_data.json");
+const SESSION_COOKIE_NAME = "klipcut_session";
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 
 for (const dir of [WORK_ROOT, UPLOAD_DIR, WORK_DIR, EXPORT_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
@@ -95,6 +101,16 @@ interface SplitRegionConfig {
   zoom: number;
 }
 
+interface WatermarkConfig {
+  enabled: boolean;
+  type: "text" | "image";
+  text?: string;
+  imageDataUrl?: string;
+  position: "top-left" | "top-right" | "bottom-left" | "bottom-right" | "center";
+  opacity: number;
+  scale: number;
+}
+
 interface ClipCandidate {
   id: string;
   title: string;
@@ -122,9 +138,11 @@ interface ClipCandidate {
   beatPulse?: boolean;
   impactShake?: boolean;
   impactFlash?: boolean;
+  impactFlashMode?: "auto" | "green" | "red";
   endingEffect?: "none" | "busted" | "wasted" | "tbc";
   endingEmoji?: string;
   pinnedTag?: string;
+  watermark?: WatermarkConfig;
   captionStyle: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
   captionAnimation?:
     | "word-pop"
@@ -188,7 +206,10 @@ type SfxId =
   | "spongebob-fail"
   | "bone-crack"
   | "dry-fart"
-  | "anime-ahh";
+  | "anime-ahh"
+  | "ding"
+  | "boom"
+  | "core";
 
 type SfxIntensity = "subtle" | "balanced" | "hype";
 
@@ -198,6 +219,7 @@ interface SfxCue {
   time: number;
   volume?: number;
   reason?: string;
+  flashColor?: "none" | "green" | "red";
 }
 
 const SFX_CATALOG_SERVER: Array<{
@@ -206,6 +228,10 @@ const SFX_CATALOG_SERVER: Array<{
   file: string;
   vibe: string;
 }> = [
+  { id: "ding", label: "Ding (Green Flash)", file: "public/assets/aistudio/ding-sound-effect.mp3", vibe: "Correct answer, win, clean W, green flash trigger" },
+  { id: "boom", label: "Boom (Red Flash)", file: "public/assets/aistudio/boom-sound-effect.mp3", vibe: "Heavy sub-bass drop, L moment, red flash impact" },
+  { id: "bone-crack", label: "Crack (Red Flash)", file: "public/assets/aistudio/bone-crack__1__9b3ba8bb.mp3", vibe: "Hard hit, oof impact, bone crack red flash" },
+  { id: "core", label: "Core (Red Flash)", file: "public/assets/aistudio/core-sound-effect.mp3", vibe: "Deep core impact hit, dark glitch drop, red flash" },
   { id: "shocked", label: "Shocked Boom", file: "public/assets/aistudio/shocked-sound-effect_65dee4c5.mp3", vibe: "Plot twist, dramatic claim, sudden shock" },
   { id: "metal-gear-alert", label: "Alert (!)", file: "public/assets/aistudio/metal-gear-alert-sound-effect_XKoHReZ_a9b37689.mp3", vibe: "Wait-what moment, spotted danger, surprise reveal" },
   { id: "bruh", label: "Bruh", file: "public/assets/aistudio/bruh-sound-effect_WstdzdM_6a04c344.mp3", vibe: "Deadpan fail, silly mistake, awkward reaction" },
@@ -214,7 +240,6 @@ const SFX_CATALOG_SERVER: Array<{
   { id: "camera-flash", label: "Camera Flash", file: "public/assets/aistudio/camera-flash-sound-effect_58f18e86.mp3", vibe: "Freeze-frame, caught in 4K, busted snapshot" },
   { id: "lego-die", label: "Lego Break", file: "public/assets/aistudio/lego-die_52863c02.mp3", vibe: "Knocked out, instant defeat, comedic crash" },
   { id: "spongebob-fail", label: "Fail Trombone", file: "public/assets/aistudio/spongebob-fail__1__7a21ade9.mp3", vibe: "Wasted / sad womp-womp, anticlimactic loss" },
-  { id: "bone-crack", label: "Bone Crack", file: "public/assets/aistudio/bone-crack__1__9b3ba8bb.mp3", vibe: "Hard hit, oof impact, physical crash" },
   { id: "dry-fart", label: "Dry Fart", file: "public/assets/aistudio/dry-fart__1__11c2bbd0.mp3", vibe: "Comedic punchline, awkward silence breaker" },
   { id: "anime-ahh", label: "Anime Ahh", file: "public/assets/aistudio/anime-ahh_059c7e7e.mp3", vibe: "Exaggerated meme reaction, goofy surprise" },
 ];
@@ -232,6 +257,7 @@ interface TranscriptLine {
 
 interface ProjectInternal {
   id: string;
+  userId?: string;
   videoMode?: "standard" | "streamer";
   originalName: string;
   filePath: string;
@@ -264,6 +290,7 @@ interface ProjectInternal {
 
 interface ExportRecord {
   id: string;
+  userId?: string;
   projectId: string;
   projectTitle: string;
   clipId: string;
@@ -280,8 +307,35 @@ interface ExportRecord {
   createdAt: string;
 }
 
+interface SavedClipPreset {
+  id: string;
+  name: string;
+  createdAt: string;
+  settings: Partial<ClipCandidate> & { videoMode?: "standard" | "streamer" };
+}
+
+interface UserRecord {
+  id: string;
+  name: string;
+  email: string;
+  passwordHash: string;
+  createdAt: string;
+}
+
+interface UserSavedDataRecord {
+  presets: SavedClipPreset[];
+  settings?: ProjectInternal["analysisSettings"];
+  autoAnalyze?: boolean;
+  selectedUploadPresetId?: string;
+  updatedAt: string;
+}
+
 const projects = new Map<string, ProjectInternal>();
 const exportsList: ExportRecord[] = [];
+const savedPresets: SavedClipPreset[] = [];
+const usersById = new Map<string, UserRecord>();
+const usersByEmail = new Map<string, UserRecord>();
+const userDataMap = new Map<string, UserSavedDataRecord>();
 
 function loadState() {
   try {
@@ -308,6 +362,60 @@ function loadState() {
   } catch (err) {
     console.warn("Could not restore exports index:", err);
   }
+  try {
+    if (fs.existsSync(PRESETS_DB_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(PRESETS_DB_PATH, "utf-8")) as SavedClipPreset[];
+      if (Array.isArray(raw)) {
+        for (const preset of raw) {
+          if (preset && typeof preset.id === "string" && typeof preset.name === "string" && preset.settings) {
+            savedPresets.push(preset);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Could not restore presets index:", err);
+  }
+  try {
+    if (fs.existsSync(USERS_DB_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(USERS_DB_PATH, "utf-8")) as UserRecord[];
+      if (Array.isArray(raw)) {
+        for (const u of raw) {
+          if (u && typeof u.id === "string" && typeof u.email === "string" && typeof u.passwordHash === "string") {
+            const normEmail = u.email.trim().toLowerCase();
+            const cleanUser: UserRecord = { ...u, email: normEmail };
+            usersById.set(cleanUser.id, cleanUser);
+            usersByEmail.set(normEmail, cleanUser);
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Could not restore users index:", err);
+  }
+  try {
+    if (fs.existsSync(USER_DATA_DB_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(USER_DATA_DB_PATH, "utf-8")) as Record<string, UserSavedDataRecord>;
+      if (raw && typeof raw === "object") {
+        for (const [uid, data] of Object.entries(raw)) {
+          if (data && typeof data === "object") {
+            userDataMap.set(uid, {
+              presets: Array.isArray(data.presets) ? data.presets.slice(0, 50) : [],
+              settings: data.settings,
+              autoAnalyze: typeof data.autoAnalyze === "boolean" ? data.autoAnalyze : undefined,
+              selectedUploadPresetId:
+                typeof data.selectedUploadPresetId === "string"
+                  ? data.selectedUploadPresetId.slice(0, 64)
+                  : undefined,
+              updatedAt: typeof data.updatedAt === "string" ? data.updatedAt : new Date().toISOString(),
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("Could not restore user data index:", err);
+  }
 }
 
 function saveProjects() {
@@ -326,11 +434,262 @@ function saveExports() {
   }
 }
 
+function savePresets() {
+  try {
+    fs.writeFileSync(PRESETS_DB_PATH, JSON.stringify(savedPresets.slice(0, 50), null, 2));
+  } catch (err) {
+    console.warn("Failed saving presets index:", err);
+  }
+}
+
+function saveUsers() {
+  try {
+    fs.writeFileSync(USERS_DB_PATH, JSON.stringify(Array.from(usersById.values()), null, 2));
+  } catch (err) {
+    console.warn("Failed saving users index:", err);
+  }
+}
+
+function saveUserData() {
+  try {
+    const obj: Record<string, UserSavedDataRecord> = {};
+    for (const [uid, data] of userDataMap.entries()) {
+      obj[uid] = data;
+    }
+    fs.writeFileSync(USER_DATA_DB_PATH, JSON.stringify(obj, null, 2));
+  } catch (err) {
+    console.warn("Failed saving user data index:", err);
+  }
+}
+
 loadState();
 
 function toPublicProject(p: ProjectInternal) {
-  const { filePath: _fp, mimeType: _mt, ...rest } = p;
+  const { filePath: _fp, mimeType: _mt, userId: _uid, ...rest } = p;
   return rest;
+}
+
+function toPublicExport(exp: ExportRecord) {
+  const { userId: _uid, ...rest } = exp;
+  return rest;
+}
+
+function toPublicUser(u: UserRecord) {
+  return {
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    createdAt: u.createdAt,
+  };
+}
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString("hex");
+  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const parts = storedHash.split(":");
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHex, "hex");
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function signSessionToken(userId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ uid: userId, exp: Date.now() + SESSION_TTL_MS }),
+    "utf-8"
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string): string | null {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const payload = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!payload || !sig) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac("sha256", SESSION_SECRET)
+      .update(payload)
+      .digest("base64url");
+    const sigBuf = Buffer.from(sig, "utf-8");
+    const expectedBuf = Buffer.from(expectedSig, "utf-8");
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf-8")) as {
+      uid?: string;
+      exp?: number;
+    };
+    if (!parsed.uid || typeof parsed.exp !== "number" || Date.now() > parsed.exp) {
+      return null;
+    }
+    return parsed.uid;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function resolveRequestAuth(req: express.Request): {
+  user: UserRecord | null;
+  viaCookieOnly: boolean;
+} {
+  const authHeader = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+  if (authHeader.startsWith("Bearer ")) {
+    const bearerToken = authHeader.slice(7).trim();
+    const uid = verifySessionToken(bearerToken);
+    const user = uid ? usersById.get(uid) || null : null;
+    if (user) {
+      return { user, viaCookieOnly: false };
+    }
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME];
+  if (cookieToken) {
+    const uid = verifySessionToken(cookieToken);
+    const user = uid ? usersById.get(uid) || null : null;
+    if (user) {
+      return { user, viaCookieOnly: true };
+    }
+  }
+  return { user: null, viaCookieOnly: false };
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (isHttps) {
+    parts.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.setHeader("Set-Cookie", parts.join("; "));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    "Path=/",
+    "HttpOnly",
+    "Max-Age=0",
+  ];
+  if (isHttps) {
+    parts.push("Secure", "SameSite=None", "Partitioned");
+  } else {
+    parts.push("SameSite=Lax");
+  }
+  res.setHeader("Set-Cookie", parts.join("; "));
+}
+
+function getOrCreateUserData(userId: string): UserSavedDataRecord {
+  const existing = userDataMap.get(userId);
+  if (existing) return existing;
+  const fresh: UserSavedDataRecord = {
+    presets: [],
+    updatedAt: new Date().toISOString(),
+  };
+  userDataMap.set(userId, fresh);
+  return fresh;
+}
+
+function sanitizePreset(raw: unknown): SavedClipPreset | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const name = typeof obj.name === "string" ? obj.name.trim().slice(0, 60) : "";
+  if (!name) return null;
+  if (!obj.settings || typeof obj.settings !== "object" || Array.isArray(obj.settings)) return null;
+  const id =
+    typeof obj.id === "string" && /^[a-zA-Z0-9_-]{4,64}$/.test(obj.id)
+      ? obj.id
+      : `preset_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+  const createdAt =
+    typeof obj.createdAt === "string" && !Number.isNaN(Date.parse(obj.createdAt))
+      ? obj.createdAt
+      : new Date().toISOString();
+  return {
+    id,
+    name,
+    createdAt,
+    settings: obj.settings as SavedClipPreset["settings"],
+  };
+}
+
+function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettings"] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const s = raw as Record<string, unknown>;
+  const targetDuration =
+    s.targetDuration === "short" || s.targetDuration === "medium" || s.targetDuration === "long"
+      ? s.targetDuration
+      : "auto";
+  const aspectRatio =
+    s.aspectRatio === "1:1" || s.aspectRatio === "16:9" ? s.aspectRatio : "9:16";
+  return {
+    videoMode: s.videoMode === "streamer" ? "streamer" : "standard",
+    targetDuration,
+    minDuration: typeof s.minDuration === "number" ? Math.max(0, Math.min(60, s.minDuration)) : 0,
+    minClips: typeof s.minClips === "number" ? Math.max(1, Math.min(10, s.minClips)) : 2,
+    maxClips: typeof s.maxClips === "number" ? Math.max(1, Math.min(10, s.maxClips)) : 5,
+    aspectRatio,
+    focusTopic: typeof s.focusTopic === "string" ? s.focusTopic.slice(0, 200) : "",
+    autoApplyAiEdits: typeof s.autoApplyAiEdits === "boolean" ? s.autoApplyAiEdits : true,
+    autoSfx: typeof s.autoSfx === "boolean" ? s.autoSfx : true,
+  };
+}
+
+function isValidEmail(email: string): boolean {
+  return email.length <= 120 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+const authRateLimits = new Map<string, { count: number; resetAt: number }>();
+function checkAuthRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = authRateLimits.get(ip);
+  if (!entry || now > entry.resetAt) {
+    authRateLimits.set(ip, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 25) return false;
+  entry.count += 1;
+  return true;
 }
 
 function getAiClient() {
@@ -340,6 +699,23 @@ function getAiClient() {
   }
   return new GoogleGenAI({
     apiKey,
+    httpOptions: {
+      timeout: 120000,
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+function getTtsAiClient() {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    throw new Error("GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.");
+  }
+  return new GoogleGenAI({
+    apiKey,
+    apiVersion: "v1beta",
     httpOptions: {
       timeout: 120000,
       headers: {
@@ -875,6 +1251,7 @@ function buildAssContent(opts: {
   endingEffect?: "none" | "busted" | "wasted" | "tbc";
   endingEmoji?: string;
   pinnedTag?: string;
+  watermark?: WatermarkConfig;
 }) {
   const {
     outW,
@@ -899,6 +1276,7 @@ function buildAssContent(opts: {
     endingEffect = "none",
     endingEmoji = "",
     pinnedTag = "",
+    watermark,
   } = opts;
   const alignment = position === "top" ? 8 : position === "middle" ? 5 : 2;
   const marginV =
@@ -1030,6 +1408,24 @@ function buildAssContent(opts: {
 
   const stampFontSize = Math.round(92 * scaleFactor);
   const tagFontSize = Math.round(38 * scaleFactor);
+  const wmScale = clamp(Number(watermark?.scale ?? 1), 0.5, 2.0);
+  const wmOpacity = clamp(Number(watermark?.opacity ?? 0.75), 0.1, 1.0);
+  const wmAlphaHex = Math.round((1 - wmOpacity) * 255)
+    .toString(16)
+    .padStart(2, "0")
+    .toUpperCase();
+  const wmFontSize = Math.round(34 * scaleFactor * wmScale);
+  const wmMargin = Math.round(Math.min(outW, outH) * 0.045);
+  const wmAlign =
+    watermark?.position === "top-left"
+      ? 7
+      : watermark?.position === "top-right"
+      ? 9
+      : watermark?.position === "bottom-left"
+      ? 1
+      : watermark?.position === "center"
+      ? 5
+      : 3;
   const stampOutline = Math.max(4, Math.round(6 * scaleFactor));
   const aeGlowBord = Math.max(5, Math.round(8 * scaleFactor));
 
@@ -1052,6 +1448,7 @@ Style: OnScreen,Noto Sans,${osFontSize},${osPrimary},&H000000FF,${osOutlineCol},
 Style: OnScreenGlow,Noto Sans,${osFontSize},&H99FFFFFF,&H000000FF,&H72FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${osAlign},64,64,${osMarginV},1
 Style: ViralStamp,Liberation Serif,${stampFontSize},&H00C87AF4,&H000000FF,&H00120B08,&H90000000,-1,0,0,0,100,100,2,0,1,${stampOutline},${Math.max(3, Math.round(4 * scaleFactor))},5,32,32,20,1
 Style: PinnedTag,Noto Sans,${tagFontSize},&H00C87AF4,&H000000FF,&H00090D11,&H80000000,-1,0,0,0,100,100,1,0,1,${Math.max(3, Math.round(4 * scaleFactor))},2,2,32,32,${Math.round(outH * 0.055)},1
+Style: Watermark,Noto Sans,${wmFontSize},&H${wmAlphaHex}FFFFFF,&H000000FF,&H${wmAlphaHex}090D11,&H00000000,-1,0,0,0,100,100,0.5,0,1,${Math.max(2, Math.round(2.5 * scaleFactor))},${Math.max(1, Math.round(2 * scaleFactor))},${wmAlign},${wmMargin},${wmMargin},${wmMargin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1199,6 +1596,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   if (pinnedTag && pinnedTag.trim()) {
     lines.push(
       `Dialogue: 2,${formatAssTime(0)},${formatAssTime(totalClipDur)},PinnedTag,,0,0,0,,{\\fad(180,150)}${escapeAssText(pinnedTag.trim().toUpperCase())}`
+    );
+  }
+
+  if (watermark?.enabled && watermark.type === "text" && watermark.text?.trim()) {
+    lines.push(
+      `Dialogue: 4,${formatAssTime(0)},${formatAssTime(totalClipDur)},Watermark,,0,0,0,,${escapeAssText(watermark.text.trim())}`
     );
   }
 
@@ -1702,6 +2105,8 @@ function buildViralFxFilters(opts: {
   beatPulse: boolean;
   impactShake: boolean;
   impactFlash?: boolean;
+  impactFlashMode?: "auto" | "green" | "red";
+  sfxFlashEvents?: Array<{ time: number; color: "green" | "red" }>;
   endingEffect: "none" | "busted" | "wasted" | "tbc";
   pulseTimes: number[];
 }): string[] {
@@ -1719,6 +2124,8 @@ function buildViralFxFilters(opts: {
     beatPulse,
     impactShake,
     impactFlash = false,
+    impactFlashMode = "auto",
+    sfxFlashEvents = [],
     endingEffect,
     pulseTimes,
   } = opts;
@@ -1783,20 +2190,48 @@ function buildViralFxFilters(opts: {
     filters.push(`zoompan=z='${zExpr}':d=1:x='${xExpr}':y='${yExpr}':s=${outW}x${outH}:fps=${safeFps}`);
   }
 
+  const allFlashBoxes: Array<{ start: number; end: number; tint: string }> = [];
+  const flashCenters: number[] = [];
+
   if (impactFlash && pulseTimes.length > 0) {
-    const flashTerms = pulseTimes
-      .map((pt) => `max(0\\,1-abs(t-${(pt + 0.08).toFixed(2)})/0.14)`)
+    pulseTimes.forEach((pt, idx) => {
+      flashCenters.push(pt + 0.08);
+      const tint =
+        impactFlashMode === "green"
+          ? "0x22C55E@0.30"
+          : impactFlashMode === "red" || idx % 2 !== 0
+          ? "0xEF4444@0.32"
+          : "0xFFD447@0.22";
+      allFlashBoxes.push({ start: pt, end: pt + 0.22, tint });
+    });
+  }
+
+  for (const ev of sfxFlashEvents) {
+    const start = Math.max(0, ev.time - 0.02);
+    const end = Math.min(clipDur, ev.time + 0.28);
+    if (end <= start) continue;
+    flashCenters.push(ev.time + 0.06);
+    allFlashBoxes.push({
+      start,
+      end,
+      tint: ev.color === "green" ? "0x22C55E@0.34" : "0xEF4444@0.35",
+    });
+  }
+
+  if (flashCenters.length > 0) {
+    const flashTerms = flashCenters
+      .slice(0, 16)
+      .map((ct) => `max(0\\,1-abs(t-${ct.toFixed(2)})/0.15)`)
       .join("+");
     const flashEnv = `min(1\\,${flashTerms})`;
     filters.push(
-      `eq=brightness='0.16*${flashEnv}':saturation='1+0.32*${flashEnv}':eval=frame`
+      `eq=brightness='0.18*${flashEnv}':saturation='1+0.34*${flashEnv}':eval=frame`
     );
-    pulseTimes.forEach((pt, idx) => {
-      const tint = idx % 2 === 0 ? "0xFFD447@0.22" : "0xEF4444@0.22";
+    for (const box of allFlashBoxes.slice(0, 16)) {
       filters.push(
-        `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${tint}:t=fill:enable='between(t,${pt},${(pt + 0.2).toFixed(2)})'`
+        `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${box.tint}:t=fill:enable='between(t,${box.start.toFixed(2)},${box.end.toFixed(2)})'`
       );
-    });
+    }
   }
 
   if (endingEffect !== "none" && clipDur >= 2.2) {
@@ -3836,10 +4271,36 @@ const upload = multer({
 async function startServer() {
   const app = express();
 
+  app.set("trust proxy", true);
+
   app.use("/api", (req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    const reqOrigin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    const hostHeader = String(req.headers["x-forwarded-host"] || req.headers.host || "").trim();
+    let originAllowed = false;
+    if (reqOrigin) {
+      try {
+        const parsedOrigin = new URL(reqOrigin);
+        if (hostHeader && parsedOrigin.host === hostHeader) {
+          originAllowed = true;
+        } else if (process.env.VITE_API_URL) {
+          const cfgOrigin = new URL(process.env.VITE_API_URL).origin;
+          if (parsedOrigin.origin === cfgOrigin) originAllowed = true;
+        }
+      } catch {
+        originAllowed = false;
+      }
+    }
+
+    if (originAllowed && reqOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Vary", "Origin");
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Range");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Content-Type, Authorization, Range, X-Requested-With"
+    );
     res.setHeader(
       "Access-Control-Expose-Headers",
       "Content-Range, Content-Length, Accept-Ranges, Content-Disposition"
@@ -3848,6 +4309,24 @@ async function startServer() {
       res.sendStatus(204);
       return;
     }
+
+    // CSRF guard on cookie-authenticated mutations
+    const isMutation =
+      req.method === "POST" ||
+      req.method === "PUT" ||
+      req.method === "PATCH" ||
+      req.method === "DELETE";
+    if (isMutation) {
+      const authInfo = resolveRequestAuth(req);
+      if (authInfo.user && authInfo.viaCookieOnly) {
+        const hasXrw = req.headers["x-requested-with"] === "XMLHttpRequest";
+        if (!originAllowed && !hasXrw) {
+          res.status(403).json({ error: "Cross-site mutation blocked." });
+          return;
+        }
+      }
+    }
+
     next();
   });
 
@@ -3857,15 +4336,223 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get("/api/videos", (_req, res) => {
+  // Auth routes
+  app.get("/api/auth/me", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    res.json({ user: user ? toPublicUser(user) : null });
+  });
+
+  app.post("/api/auth/register", (req, res) => {
+    const ip = String(req.ip || req.socket.remoteAddress || "unknown");
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: "Too many authentication attempts. Please wait a few minutes." });
+      return;
+    }
+    const name = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 60) : "";
+    const emailRaw = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (name.length < 2) {
+      res.status(400).json({ error: "Please enter your name (at least 2 characters)." });
+      return;
+    }
+    if (!isValidEmail(emailRaw)) {
+      res.status(400).json({ error: "Please enter a valid email address." });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: "Password must be between 8 and 128 characters." });
+      return;
+    }
+    if (usersByEmail.has(emailRaw)) {
+      res.status(409).json({ error: "An account with this email already exists. Please sign in." });
+      return;
+    }
+
+    const user: UserRecord = {
+      id: `usr_${crypto.randomBytes(6).toString("hex")}`,
+      name,
+      email: emailRaw,
+      passwordHash: hashPassword(password),
+      createdAt: new Date().toISOString(),
+    };
+    usersById.set(user.id, user);
+    usersByEmail.set(user.email, user);
+    saveUsers();
+
+    const userData = getOrCreateUserData(user.id);
+    if (Array.isArray(req.body?.initialPresets)) {
+      const sanitized = (req.body.initialPresets as unknown[])
+        .map(sanitizePreset)
+        .filter((p): p is SavedClipPreset => Boolean(p))
+        .slice(0, 50);
+      if (sanitized.length > 0) {
+        userData.presets = sanitized;
+      }
+    }
+    const initSettings = sanitizeAnalysisSettings(req.body?.initialSettings);
+    if (initSettings) userData.settings = initSettings;
+    if (typeof req.body?.initialAutoAnalyze === "boolean") {
+      userData.autoAnalyze = req.body.initialAutoAnalyze;
+    }
+    if (typeof req.body?.initialSelectedUploadPresetId === "string") {
+      userData.selectedUploadPresetId = req.body.initialSelectedUploadPresetId.slice(0, 64);
+    }
+    userData.updatedAt = new Date().toISOString();
+    saveUserData();
+
+    const token = signSessionToken(user.id);
+    setSessionCookie(req, res, token);
+    res.json({ user: toPublicUser(user), token, data: userData });
+  });
+
+  app.post("/api/auth/login", (req, res) => {
+    const ip = String(req.ip || req.socket.remoteAddress || "unknown");
+    if (!checkAuthRateLimit(ip)) {
+      res.status(429).json({ error: "Too many authentication attempts. Please wait a few minutes." });
+      return;
+    }
+    const emailRaw = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+
+    if (!isValidEmail(emailRaw) || !password) {
+      res.status(400).json({ error: "Email and password are required." });
+      return;
+    }
+    const user = usersByEmail.get(emailRaw);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      res.status(401).json({ error: "Invalid email or password." });
+      return;
+    }
+
+    const token = signSessionToken(user.id);
+    setSessionCookie(req, res, token);
+    const data = getOrCreateUserData(user.id);
+    res.json({ user: toPublicUser(user), token, data });
+  });
+
+  app.post("/api/auth/logout", (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Authenticated user saved data (presets, studio defaults, preferences)
+  app.get("/api/user/data", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    if (!user) {
+      res.status(401).json({ error: "Sign in required." });
+      return;
+    }
+    const data = getOrCreateUserData(user.id);
+    res.json({ user: toPublicUser(user), data });
+  });
+
+  app.put("/api/user/data", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    if (!user) {
+      res.status(401).json({ error: "Sign in required." });
+      return;
+    }
+    const data = getOrCreateUserData(user.id);
+    if (Array.isArray(req.body?.presets)) {
+      data.presets = (req.body.presets as unknown[])
+        .map(sanitizePreset)
+        .filter((p): p is SavedClipPreset => Boolean(p))
+        .slice(0, 50);
+    }
+    if (req.body?.settings !== undefined) {
+      const cleanSettings = sanitizeAnalysisSettings(req.body.settings);
+      if (cleanSettings) data.settings = cleanSettings;
+    }
+    if (typeof req.body?.autoAnalyze === "boolean") {
+      data.autoAnalyze = req.body.autoAnalyze;
+    }
+    if (typeof req.body?.selectedUploadPresetId === "string") {
+      data.selectedUploadPresetId = req.body.selectedUploadPresetId.slice(0, 64);
+    }
+    data.updatedAt = new Date().toISOString();
+    saveUserData();
+    res.json({ ok: true, data });
+  });
+
+  app.get("/api/videos", (req, res) => {
+    const { user } = resolveRequestAuth(req);
     const list = Array.from(projects.values())
+      .filter((p) => !p.userId || (user && p.userId === user.id))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
       .map(toPublicProject);
     res.json({ projects: list });
   });
 
-  app.get("/api/exports", (_req, res) => {
-    res.json({ exports: exportsList });
+  app.get("/api/exports", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    const filtered = exportsList
+      .filter((e) => !e.userId || (user && e.userId === user.id))
+      .map(toPublicExport);
+    res.json({ exports: filtered });
+  });
+
+  app.get("/api/presets", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    if (user) {
+      res.json({ presets: getOrCreateUserData(user.id).presets });
+      return;
+    }
+    res.json({ presets: savedPresets });
+  });
+
+  app.post("/api/presets", (req, res) => {
+    const preset = sanitizePreset(req.body);
+    if (!preset) {
+      res.status(400).json({ error: "Preset name and settings are required." });
+      return;
+    }
+
+    const { user } = resolveRequestAuth(req);
+    if (user) {
+      const data = getOrCreateUserData(user.id);
+      const existingIdx = data.presets.findIndex((p) => p.id === preset.id);
+      if (existingIdx !== -1) data.presets.splice(existingIdx, 1);
+      data.presets.unshift(preset);
+      if (data.presets.length > 50) data.presets.length = 50;
+      data.updatedAt = new Date().toISOString();
+      saveUserData();
+      res.json({ preset, presets: data.presets });
+      return;
+    }
+
+    const existingIdx = savedPresets.findIndex((p) => p.id === preset.id);
+    if (existingIdx !== -1) {
+      savedPresets.splice(existingIdx, 1);
+    }
+    savedPresets.unshift(preset);
+    if (savedPresets.length > 50) {
+      savedPresets.length = 50;
+    }
+    savePresets();
+    res.json({ preset, presets: savedPresets });
+  });
+
+  app.delete("/api/presets/:id", (req, res) => {
+    const { user } = resolveRequestAuth(req);
+    if (user) {
+      const data = getOrCreateUserData(user.id);
+      const idx = data.presets.findIndex((p) => p.id === req.params.id);
+      if (idx !== -1) {
+        data.presets.splice(idx, 1);
+        data.updatedAt = new Date().toISOString();
+        saveUserData();
+      }
+      res.json({ ok: true, presets: data.presets });
+      return;
+    }
+
+    const idx = savedPresets.findIndex((p) => p.id === req.params.id);
+    if (idx !== -1) {
+      savedPresets.splice(idx, 1);
+      savePresets();
+    }
+    res.json({ ok: true, presets: savedPresets });
   });
 
   interface PendingUpload {
@@ -4099,8 +4786,10 @@ async function startServer() {
       const videoMode: "standard" | "streamer" =
         req.body?.videoMode === "streamer" ? "streamer" : "standard";
 
+      const { user: uploadUser } = resolveRequestAuth(req);
       const project: ProjectInternal = {
         id,
+        userId: uploadUser?.id,
         videoMode,
         originalName: pending.originalName,
         filePath: pending.filePath,
@@ -4149,9 +4838,11 @@ async function startServer() {
       await generateFilmstrip(req.file.path, projWorkDir, meta.duration, thumbCount);
       const videoMode: "standard" | "streamer" =
         req.body?.videoMode === "streamer" ? "streamer" : "standard";
+      const { user: uploadUser } = resolveRequestAuth(req);
 
       const project: ProjectInternal = {
         id,
+        userId: uploadUser?.id,
         videoMode,
         originalName: req.file.originalname || "uploaded-video.mp4",
         filePath: req.file.path,
@@ -4195,8 +4886,8 @@ async function startServer() {
       let usedTts = false;
 
       try {
-        const ai = getAiClient();
-        const ttsResponse = await ai.models.generateContent({
+        const ttsAi = getTtsAiClient();
+        const ttsResponse = await ttsAi.models.generateContent({
           model: "gemini-3.8-flash-lite-tts",
           contents: [
             {
@@ -4206,6 +4897,11 @@ async function startServer() {
           ],
           config: {
             responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Kore" },
+              },
+            },
           },
         });
         const base64Audio =
@@ -4418,6 +5114,10 @@ async function startServer() {
             ],
       };
 
+      const { user: sampleUser } = resolveRequestAuth(req);
+      if (sampleUser) {
+        project.userId = sampleUser.id;
+      }
       projects.set(id, project);
       saveProjects();
       res.json({ project: toPublicProject(project), fallbackUsed: !usedTts });
@@ -4426,6 +5126,23 @@ async function startServer() {
       const message = formatGeminiError(err, "Failed to generate sample video.");
       res.status(500).json({ error: message });
     }
+  });
+
+  // Ownership check middleware for all project-scoped video routes
+  app.use("/api/videos/:id", (req, res, next) => {
+    if (req.params.id === "upload" || req.params.id === "sample") {
+      next();
+      return;
+    }
+    const project = projects.get(req.params.id);
+    if (project && project.userId) {
+      const { user } = resolveRequestAuth(req);
+      if (!user || user.id !== project.userId) {
+        res.status(403).json({ error: "Please sign in to access this project." });
+        return;
+      }
+    }
+    next();
   });
 
   const handleVideoSource = async (req: express.Request, res: express.Response) => {
@@ -5416,9 +6133,11 @@ Rules:
       beatPulse = false,
       impactShake = false,
       impactFlash = false,
+      impactFlashMode = "auto",
       endingEffect = "none",
       endingEmoji = "",
       pinnedTag = "",
+      watermark,
       captionStyle = "hormozi",
       captionAnimation = "word-pop",
       captionMode = "phrase",
@@ -5459,9 +6178,11 @@ Rules:
       beatPulse?: boolean;
       impactShake?: boolean;
       impactFlash?: boolean;
+      impactFlashMode?: "auto" | "green" | "red";
       endingEffect?: "none" | "busted" | "wasted" | "tbc";
       endingEmoji?: string;
       pinnedTag?: string;
+      watermark?: WatermarkConfig;
       captionStyle?: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
       captionAnimation?:
         | "word-pop"
@@ -5528,6 +6249,24 @@ Rules:
     const filename = `${slug}-${aspectRatio.replace(":", "x")}-${exportId}.mp4`;
     const outPath = path.join(EXPORT_DIR, filename);
 
+    const safeWatermark: WatermarkConfig | undefined =
+      watermark && typeof watermark === "object" && watermark.enabled
+        ? {
+            enabled: true,
+            type: watermark.type === "image" ? "image" : "text",
+            text: typeof watermark.text === "string" ? watermark.text.trim().slice(0, 40) : "",
+            imageDataUrl:
+              typeof watermark.imageDataUrl === "string" ? watermark.imageDataUrl : undefined,
+            position: (["top-left", "top-right", "bottom-left", "bottom-right", "center"] as const).includes(
+              watermark.position
+            )
+              ? watermark.position
+              : "bottom-right",
+            opacity: clamp(Number(watermark.opacity ?? 0.75), 0.1, 1.0),
+            scale: clamp(Number(watermark.scale ?? 1.0), 0.5, 2.0),
+          }
+        : undefined;
+
     const hasCaptions = captionStyle !== "none" && Array.isArray(captions) && captions.length > 0;
     const hasOnScreen =
       Boolean(onScreenTextEnabled) &&
@@ -5535,6 +6274,9 @@ Rules:
       onScreenTexts.some((t) => Boolean(t?.text?.trim()));
     const hasEndingStamp = endingEffect && endingEffect !== "none" && clipDur >= 2.2;
     const hasPinnedTag = Boolean(pinnedTag && pinnedTag.trim());
+    const hasTextWatermark = Boolean(
+      safeWatermark?.enabled && safeWatermark.type === "text" && safeWatermark.text
+    );
 
     const masterSfxVolume = clamp(Number(sfxVolume ?? 1), 0, 1.5);
     const activeSfxCues =
@@ -5557,8 +6299,9 @@ Rules:
 
     onStage?.("Building captions, graphics & timeline filters...");
     let assPath: string | null = null;
+    let wmPath: string | null = null;
     try {
-      if (hasCaptions || hasOnScreen || hasEndingStamp || hasPinnedTag) {
+      if (hasCaptions || hasOnScreen || hasEndingStamp || hasPinnedTag || hasTextWatermark) {
         const assContent = buildAssContent({
           outW,
           outH,
@@ -5582,9 +6325,24 @@ Rules:
           endingEffect,
           endingEmoji,
           pinnedTag,
+          watermark: safeWatermark,
         });
         assPath = path.join(EXPORT_DIR, `${exportId}.ass`);
         fs.writeFileSync(assPath, assContent, "utf-8");
+      }
+
+      if (safeWatermark?.enabled && safeWatermark.type === "image" && safeWatermark.imageDataUrl) {
+        const m = safeWatermark.imageDataUrl.match(
+          /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i
+        );
+        if (m) {
+          const imgBuf = Buffer.from(m[2], "base64");
+          if (imgBuf.length > 0 && imgBuf.length <= 3 * 1024 * 1024) {
+            const ext = m[1].toLowerCase() === "jpeg" ? "jpg" : m[1].toLowerCase();
+            wmPath = path.join(EXPORT_DIR, `wm_${exportId}.${ext}`);
+            fs.writeFileSync(wmPath, imgBuf);
+          }
+        }
       }
 
       const escapedAss = assPath
@@ -5616,9 +6374,27 @@ Rules:
       }
 
       const baseInputCount = hasSecondaryInput && secondaryProj ? 2 : 1;
+      const wmInputIdx = wmPath ? baseInputCount : -1;
+      if (wmPath) {
+        args.push("-i", wmPath);
+      }
+      const sfxInputStart = baseInputCount + (wmPath ? 1 : 0);
       for (const sfx of activeSfxCues) {
         args.push("-i", sfx.sfxPath);
       }
+
+      const sfxFlashEvents: Array<{ time: number; color: "green" | "red" }> =
+        sfxEnabled && Array.isArray(sfxCues)
+          ? sfxCues
+              .map((cue) => {
+                if (cue?.flashColor !== "green" && cue?.flashColor !== "red") return null;
+                const relSec = Number(cue.time) - safeStart;
+                if (!Number.isFinite(relSec) || relSec < -0.1 || relSec > clipDur - 0.02) return null;
+                return { time: Math.max(0, relSec), color: cue.flashColor };
+              })
+              .filter((x): x is { time: number; color: "green" | "red" } => Boolean(x))
+              .slice(0, 12)
+          : [];
 
       const pulseTimes = computePulseTimestamps(captions, safeStart, safeEnd);
       const fxFilters = buildViralFxFilters({
@@ -5634,11 +6410,37 @@ Rules:
         beatPulse: Boolean(beatPulse),
         impactShake: Boolean(impactShake),
         impactFlash: Boolean(impactFlash),
+        impactFlashMode: impactFlashMode === "green" || impactFlashMode === "red" ? impactFlashMode : "auto",
+        sfxFlashEvents,
         endingEffect,
         pulseTimes,
       });
       const fxChain = fxFilters.length > 0 ? `,${fxFilters.join(",")}` : "";
       const subSuffix = escapedAss ? `,ass='${escapedAss}'` : "";
+
+      const applyWatermarkAndSubs = (baseChainWithOutLabel: string, baseLabel: string): string => {
+        if (!wmPath || wmInputIdx < 0 || !safeWatermark) {
+          return `${baseChainWithOutLabel}`;
+        }
+        const wmW = even(clamp(Math.round(outW * 0.18 * safeWatermark.scale), 32, Math.round(outW * 0.72)));
+        const margin = Math.round(Math.min(outW, outH) * 0.045);
+        const pos = safeWatermark.position;
+        const overlayCoords =
+          pos === "top-left"
+            ? `${margin}:${margin}`
+            : pos === "top-right"
+            ? `W-w-${margin}:${margin}`
+            : pos === "bottom-left"
+            ? `${margin}:H-h-${margin}`
+            : pos === "center"
+            ? `(W-w)/2:(H-h)/2`
+            : `W-w-${margin}:H-h-${margin}`;
+        const alphaFilter =
+          safeWatermark.opacity < 0.99
+            ? `,format=rgba,colorchannelmixer=aa=${safeWatermark.opacity.toFixed(2)}`
+            : ",format=rgba";
+        return `${baseChainWithOutLabel};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${baseLabel}][wm]overlay=${overlayCoords}${subSuffix}[vout]`;
+      };
 
       let videoFilterGraph = "";
       let useSimpleVf = false;
@@ -5668,7 +6470,14 @@ Rules:
             splitBottomCrop
           );
           const trim0 = `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS`;
-          videoFilterGraph = `[0:v]${trim0},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+          if (wmPath) {
+            videoFilterGraph = applyWatermarkAndSubs(
+              `[0:v]${trim0},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
+              "vbase"
+            );
+          } else {
+            videoFilterGraph = `[0:v]${trim0},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+          }
         } else {
           const botCropFilter = computeRegionCropFilter(
             project.width,
@@ -5677,7 +6486,14 @@ Rules:
             botH,
             splitBottomCrop
           );
-          videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+          if (wmPath) {
+            videoFilterGraph = applyWatermarkAndSubs(
+              `[0:v]setpts=PTS-STARTPTS,split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
+              "vbase"
+            );
+          } else {
+            videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+          }
         }
       } else if (cropMode === "fit") {
         const { bgFilter, fgScale } = computeFitOverlayFilter(
@@ -5686,7 +6502,14 @@ Rules:
           outW,
           outH
         );
-        videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[bg_src][fg_src];[bg_src]${bgFilter},boxblur=25:5[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2${fxChain}${subSuffix}[vout]`;
+        if (wmPath) {
+          videoFilterGraph = applyWatermarkAndSubs(
+            `[0:v]setpts=PTS-STARTPTS,split=2[bg_src][fg_src];[bg_src]${bgFilter},boxblur=25:5[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2${fxChain}[vbase]`,
+            "vbase"
+          );
+        } else {
+          videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[bg_src][fg_src];[bg_src]${bgFilter},boxblur=25:5[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2${fxChain}${subSuffix}[vout]`;
+        }
       } else {
         const cropFilter = computeFillCropFilter(
           project.width,
@@ -5695,11 +6518,18 @@ Rules:
           outH,
           focusX
         );
-        simpleVfStr = `setpts=PTS-STARTPTS,${cropFilter}${fxChain}${subSuffix}`;
-        if (activeSfxCues.length > 0) {
-          videoFilterGraph = `[0:v]${simpleVfStr}[vout]`;
+        if (wmPath) {
+          videoFilterGraph = applyWatermarkAndSubs(
+            `[0:v]setpts=PTS-STARTPTS,${cropFilter}${fxChain}[vbase]`,
+            "vbase"
+          );
         } else {
-          useSimpleVf = true;
+          simpleVfStr = `setpts=PTS-STARTPTS,${cropFilter}${fxChain}${subSuffix}`;
+          if (activeSfxCues.length > 0) {
+            videoFilterGraph = `[0:v]${simpleVfStr}[vout]`;
+          } else {
+            useSimpleVf = true;
+          }
         }
       }
 
@@ -5720,7 +6550,7 @@ Rules:
 
         const sfxLabels: string[] = [];
         activeSfxCues.forEach((sfx, idx) => {
-          const inputIdx = baseInputCount + idx;
+          const inputIdx = sfxInputStart + idx;
           const label = `[sfx${idx}]`;
           sfxLabels.push(label);
           filterParts.push(
@@ -5749,7 +6579,7 @@ Rules:
         }
       } else {
         args.push("-filter_complex", videoFilterGraph, "-map", "[vout]", "-map", "0:a?");
-        if (hasSecondaryInput) {
+        if (hasSecondaryInput || wmPath) {
           args.push("-t", clipDur.toFixed(3));
         }
         if (project.hasAudio) {
@@ -5795,6 +6625,7 @@ Rules:
       const stat = fs.statSync(outPath);
       const record: ExportRecord = {
         id: exportId,
+        userId: project.userId,
         projectId: project.id,
         projectTitle: project.originalName,
         clipId: clipId || "custom",
@@ -5813,11 +6644,18 @@ Rules:
 
       exportsList.unshift(record);
       saveExports();
-      return record;
+      return toPublicExport(record) as ExportRecord;
     } finally {
       if (assPath && fs.existsSync(assPath)) {
         try {
           fs.unlinkSync(assPath);
+        } catch {
+          // ignore
+        }
+      }
+      if (wmPath && fs.existsSync(wmPath)) {
+        try {
+          fs.unlinkSync(wmPath);
         } catch {
           // ignore
         }
@@ -5894,6 +6732,14 @@ Rules:
 
   const handleExportDownload = (req: express.Request, res: express.Response) => {
     const safeName = path.basename(req.params.filename);
+    const matchingExport = exportsList.find((e) => e.filename === safeName);
+    if (matchingExport?.userId) {
+      const { user } = resolveRequestAuth(req);
+      if (!user || user.id !== matchingExport.userId) {
+        res.status(403).json({ error: "Please sign in to access this export." });
+        return;
+      }
+    }
     const filePath = path.join(EXPORT_DIR, safeName);
     if (!fs.existsSync(filePath)) {
       res.status(404).json({ error: "Exported file not found." });
@@ -5912,6 +6758,14 @@ Rules:
     if (idx === -1) {
       res.status(404).json({ error: "Export not found." });
       return;
+    }
+    const target = exportsList[idx];
+    if (target.userId) {
+      const { user } = resolveRequestAuth(req);
+      if (!user || user.id !== target.userId) {
+        res.status(403).json({ error: "Please sign in to delete this export." });
+        return;
+      }
     }
     const [removed] = exportsList.splice(idx, 1);
     try {
