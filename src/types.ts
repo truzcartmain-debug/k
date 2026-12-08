@@ -4,12 +4,9 @@ export type CaptionStyle =
   | 'hormozi'
   | 'speed-viral'
   | 'reaction-pop'
-  | 'ae-glow'
-  | 'ae-amber'
-  | 'ae-cyan'
-  | 'ae-violet'
-  | 'ae-emerald'
-  | 'ae-crimson'
+  | 'ae-crimson-halo'
+  | 'ae-white-halo'
+  | 'ae-ember-red'
   | 'clean'
   | 'neon'
   | 'serif'
@@ -25,19 +22,11 @@ export type CaptionAnimation =
   | 'focus-blur'
   | 'glow-sweep'
   | 'glow'
-  | 'ae-glow-fade'
-  | 'ae-grow'
-  | 'ae-bloom-grow'
+  | 'ae-ember-type'
+  | 'ae-crimson-split'
+  | 'ae-word-blur'
+  | 'ae-glow-drift'
   | 'fade-in'
-  | 'ae-tracking'
-  | 'ae-char-wave'
-  | 'ae-skew-wipe'
-  | 'ae-glitch'
-  | 'ae-swirl-in'
-  | 'ae-wipe-reveal'
-  | 'ae-word-snap'
-  | 'ae-cinematic-fade'
-  | 'ae-drip-glow'
   | 'flip-in'
   | 'slide-up'
   | 'typewriter'
@@ -47,12 +36,9 @@ export type CaptionPosition = 'bottom' | 'middle' | 'top';
 export type CaptionSize = 'sm' | 'md' | 'lg';
 export type OnScreenTextStyle =
   | 'white-box'
-  | 'ae-glow'
-  | 'ae-amber'
-  | 'ae-cyan'
-  | 'ae-violet'
-  | 'ae-emerald'
-  | 'ae-crimson'
+  | 'ae-crimson-halo'
+  | 'ae-white-halo'
+  | 'ae-ember-red'
   | 'banner'
   | 'bold-white'
   | 'lime-box'
@@ -62,24 +48,16 @@ export type OnScreenTextAnimation =
   | 'slide-up'
   | 'zoom-slam'
   | 'glow'
-  | 'ae-glow-fade'
-  | 'ae-grow'
-  | 'ae-bloom-grow'
+  | 'ae-ember-type'
+  | 'ae-crimson-split'
+  | 'ae-word-blur'
+  | 'ae-glow-drift'
   | 'fade-in'
-  | 'ae-tracking'
-  | 'ae-char-wave'
-  | 'ae-skew-wipe'
-  | 'ae-glitch'
-  | 'ae-swirl-in'
-  | 'ae-wipe-reveal'
-  | 'ae-word-snap'
-  | 'ae-cinematic-fade'
-  | 'ae-drip-glow'
   | 'typewriter'
   | 'none';
 export type OnScreenTextPosition = 'top' | 'upper-middle' | 'lower-middle';
 export type OnScreenTextAiMode = 'hook' | 'callouts' | 'full';
-export type TargetDuration = 'auto' | 'short' | 'medium' | 'long';
+export type TargetDuration = 'auto' | '7-17s' | 'short' | 'medium' | 'long';
 export type ExportQuality = '720p' | '1080p';
 export type AiRewriteTone = 'viral' | 'curiosity' | 'bold' | 'educational';
 export type ColorGrade =
@@ -244,14 +222,29 @@ export interface TranscriptLine {
 
 export type VideoMode = 'standard' | 'streamer';
 
+export interface AiModelOption {
+  id: string;
+  label: string;
+  provider: 'auto' | 'gemini' | 'openrouter';
+  description: string;
+  supportsAudio: boolean;
+}
+
+export interface AiProviderStatus {
+  hasGeminiKey: boolean;
+  hasOpenRouterKey: boolean;
+}
+
 export interface AnalysisSettings {
   videoMode?: VideoMode;
   targetDuration: TargetDuration;
   minDuration: number; // seconds, 0 = auto/no minimum
+  maxDuration?: number; // seconds, 0 = auto/no maximum
   minClips: number;
   maxClips: number;
   aspectRatio: AspectRatio;
   focusTopic: string;
+  aiModel?: string;
   autoApplyAiEdits?: boolean;
   autoSfx?: boolean;
 }

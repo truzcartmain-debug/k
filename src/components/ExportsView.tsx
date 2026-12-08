@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { Download, Film, Sparkles, Trash2 } from 'lucide-react';
 import { ClipCandidate, ExportQuality, ExportRecord, VideoProject } from '../types';
 import { formatBytes, formatDurationLabel } from '../utils/format';
-import { apiUrl } from '../lib/api';
+import { mediaUrl } from '../lib/api';
 import { downloadExportFile } from '../lib/download';
 
 interface ExportsViewProps {
@@ -111,7 +111,7 @@ export function ExportsView({
             >
               <div className="aspect-video bg-black border-b border-zinc-200">
                 <video
-                  src={apiUrl(exp.previewUrl)}
+                  src={mediaUrl(exp.previewUrl)}
                   controls
                   playsInline
                   preload="metadata"

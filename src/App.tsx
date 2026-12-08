@@ -11,6 +11,8 @@ import { TranscriptView } from './components/TranscriptView';
 import { ExportsView } from './components/ExportsView';
 import { AuthModal } from './components/AuthModal';
 import {
+  AiModelOption,
+  AiProviderStatus,
   AiRewriteOption,
   AiRewriteTone,
   AnalysisSettings,
@@ -27,7 +29,14 @@ import {
   VideoProject,
   WatermarkConfig,
 } from './types';
-import { apiFetch, apiUrl, getAuthHeaders, setAuthToken } from './lib/api';
+import {
+  apiFetch,
+  apiUrl,
+  getAuthHeaders,
+  setAuthToken,
+  setMediaToken,
+  setSelectedAiModelHeader,
+} from './lib/api';
 import {
   applyPresetSettingsToClip,
   extractPresetSettingsFromClip,
@@ -149,16 +158,82 @@ export default function App() {
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
 
-  const [settings, setSettings] = useState<AnalysisSettings>({
-    videoMode: 'standard',
-    targetDuration: 'auto',
-    minDuration: 0,
-    minClips: 2,
-    maxClips: 5,
-    aspectRatio: '9:16',
-    focusTopic: '',
-    autoApplyAiEdits: true,
-    autoSfx: true,
+  const [settings, setSettings] = useState<AnalysisSettings>(() => {
+    let savedModel = 'auto';
+    try {
+      savedModel = localStorage.getItem('klipcut_ai_model') || 'auto';
+    } catch {
+      savedModel = 'auto';
+    }
+    setSelectedAiModelHeader(savedModel);
+    return {
+      videoMode: 'standard',
+      targetDuration: 'auto',
+      minDuration: 0,
+      maxDuration: 0,
+      minClips: 2,
+      maxClips: 5,
+      aspectRatio: '9:16',
+      focusTopic: '',
+      aiModel: savedModel,
+      autoApplyAiEdits: true,
+      autoSfx: true,
+    };
+  });
+  const [aiModels, setAiModels] = useState<AiModelOption[]>([
+    {
+      id: 'auto',
+      label: 'Auto (Best Available)',
+      provider: 'auto',
+      description: 'Automatically picks the best configured provider and model',
+      supportsAudio: true,
+    },
+    {
+      id: 'gemini-4-hydrogen',
+      label: 'Gemini 4 Flash',
+      provider: 'gemini',
+      description: 'Fast multimodal video, audio & caption alignment via Gemini API',
+      supportsAudio: true,
+    },
+    {
+      id: 'gemini-3.1-flash-lite',
+      label: 'Gemini 3.1 Flash Lite',
+      provider: 'gemini',
+      description: 'Ultra-fast, lightweight Gemini model for rapid edits',
+      supportsAudio: true,
+    },
+    {
+      id: 'openrouter:google/gemini-2.5-flash',
+      label: 'OpenRouter · Gemini 2.5 Flash',
+      provider: 'openrouter',
+      description: 'Fast multimodal audio + vision via OpenRouter',
+      supportsAudio: true,
+    },
+    {
+      id: 'openrouter:google/gemini-2.5-pro',
+      label: 'OpenRouter · Gemini 2.5 Pro',
+      provider: 'openrouter',
+      description: 'Highest-accuracy reasoning & subtitle alignment via OpenRouter',
+      supportsAudio: true,
+    },
+    {
+      id: 'openrouter:google/gemini-2.5-flash-lite',
+      label: 'OpenRouter · Gemini 2.5 Flash Lite',
+      provider: 'openrouter',
+      description: 'Low-cost rapid OpenRouter model',
+      supportsAudio: true,
+    },
+    {
+      id: 'openrouter:openai/gpt-4o-audio-preview',
+      label: 'OpenRouter · GPT-4o Audio',
+      provider: 'openrouter',
+      description: 'OpenAI multimodal audio preview via OpenRouter',
+      supportsAudio: true,
+    },
+  ]);
+  const [aiProviderStatus, setAiProviderStatus] = useState<AiProviderStatus>({
+    hasGeminiKey: false,
+    hasOpenRouterKey: false,
   });
   const [autoAnalyze, setAutoAnalyze] = useState(true);
 
@@ -223,6 +298,31 @@ export default function App() {
     [authUser, queueUserDataSync]
   );
 
+  const handleAiModelChange = useCallback(
+    (nextModel: string) => {
+      const cleaned = (nextModel || 'auto').trim() || 'auto';
+      setSelectedAiModelHeader(cleaned);
+      try {
+        localStorage.setItem('klipcut_ai_model', cleaned);
+      } catch {
+        // ignore storage errors
+      }
+      setSettings((prev) => {
+        const updated = { ...prev, aiModel: cleaned };
+        if (authUser) {
+          queueUserDataSync({ settings: updated });
+        }
+        return updated;
+      });
+      apiFetch('/api/ai/model', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: cleaned }),
+      }).catch(() => undefined);
+    },
+    [authUser, queueUserDataSync]
+  );
+
   const handleAutoAnalyzeChange = useCallback(
     (next: boolean) => {
       setAutoAnalyze(next);
@@ -271,15 +371,48 @@ export default function App() {
     const localGuestAtBoot = loadLocalPresets(null);
     Promise.all([
       apiFetch('/api/auth/me')
-        .then((r) => safeParseJson<{ user?: AuthUser | null }>(r))
-        .catch(() => ({ user: null })),
+        .then((r) => safeParseJson<{ user?: AuthUser | null; mediaToken?: string | null }>(r))
+        .catch(() => ({ user: null, mediaToken: null })),
       apiFetch('/api/videos').then((r) => safeParseJson<{ projects?: VideoProject[] }>(r)),
       apiFetch('/api/exports').then((r) => safeParseJson<{ exports?: ExportRecord[] }>(r)),
       apiFetch('/api/presets')
         .then((r) => safeParseJson<{ presets?: SavedClipPreset[] }>(r))
         .catch(() => ({ presets: [] as SavedClipPreset[] })),
+      apiFetch('/api/ai/models')
+        .then((r) =>
+          safeParseJson<{
+            selectedModel?: string;
+            hasGeminiKey?: boolean;
+            hasOpenRouterKey?: boolean;
+            models?: AiModelOption[];
+          }>(r)
+        )
+        .catch(() => null),
     ])
-      .then(async ([authRes, vidRes, expRes, presetRes]) => {
+      .then(async ([authRes, vidRes, expRes, presetRes, modelRes]) => {
+        if (modelRes) {
+          if (Array.isArray(modelRes.models) && modelRes.models.length > 0) {
+            setAiModels(modelRes.models);
+          }
+          setAiProviderStatus({
+            hasGeminiKey: Boolean(modelRes.hasGeminiKey),
+            hasOpenRouterKey: Boolean(modelRes.hasOpenRouterKey),
+          });
+          if (modelRes.selectedModel) {
+            let localPref: string | null = null;
+            try {
+              localPref = localStorage.getItem('klipcut_ai_model');
+            } catch {
+              localPref = null;
+            }
+            const resolved = localPref || modelRes.selectedModel;
+            setSelectedAiModelHeader(resolved);
+            setSettings((prev) => ({ ...prev, aiModel: resolved }));
+          }
+        }
+        if (authRes && 'mediaToken' in authRes) {
+          setMediaToken(authRes.mediaToken || null);
+        }
         if (Array.isArray(vidRes.projects)) {
           setProjects(vidRes.projects);
           if (vidRes.projects.length > 0) {
@@ -309,7 +442,14 @@ export default function App() {
             setSavedPresets(mergedUser);
             saveLocalPresets(mergedUser, signedInUser.id);
             if (userDataRes.data?.settings) {
-              setSettings(userDataRes.data.settings);
+              const userModel = userDataRes.data.settings.aiModel;
+              if (userModel) {
+                setSelectedAiModelHeader(userModel);
+              }
+              setSettings({
+                ...userDataRes.data.settings,
+                maxDuration: userDataRes.data.settings.maxDuration ?? 0,
+              });
             }
             if (typeof userDataRes.data?.autoAnalyze === 'boolean') {
               setAutoAnalyze(userDataRes.data.autoAnalyze);
@@ -352,8 +492,9 @@ export default function App() {
   }, []);
 
   const handleAuthSuccess = useCallback(
-    async (user: AuthUser, token: string, data: UserSavedData) => {
+    async (user: AuthUser, token: string, data: UserSavedData, mediaToken?: string) => {
       setAuthToken(token);
+      setMediaToken(mediaToken || null);
       setAuthUser(user);
 
       // Merge any current guest presets into the signed-in account cleanly
@@ -371,7 +512,12 @@ export default function App() {
           ? data.selectedUploadPresetId
           : selectedUploadPresetId;
 
-      if (data.settings) setSettings(data.settings);
+      if (data.settings) {
+        setSettings({
+          ...data.settings,
+          maxDuration: data.settings.maxDuration ?? 0,
+        });
+      }
       if (typeof data.autoAnalyze === 'boolean') setAutoAnalyze(data.autoAnalyze);
       setSelectedUploadPresetId(nextUploadPresetId);
       saveSelectedUploadPresetId(nextUploadPresetId, user.id);
@@ -401,6 +547,7 @@ export default function App() {
       // Ignore logout network issues
     }
     setAuthToken(null);
+    setMediaToken(null);
     setAuthUser(null);
     const guestPresets = loadLocalPresets(null);
     setSavedPresets(guestPresets);
@@ -1461,6 +1608,10 @@ export default function App() {
             errorMessage={errorMessage}
             onDismissError={() => setErrorMessage(null)}
             fileInputRef={fileInputRef}
+            aiModels={aiModels}
+            aiModel={settings.aiModel || 'auto'}
+            onAiModelChange={handleAiModelChange}
+            aiProviderStatus={aiProviderStatus}
           />
         )}
 
@@ -1506,6 +1657,9 @@ export default function App() {
             seekRequest={seekRequest}
             onSeekTo={(time) => setSeekRequest({ time, seq: Date.now() })}
             reanalyzing={reanalyzing}
+            aiModels={aiModels}
+            aiModel={settings.aiModel || 'auto'}
+            onAiModelChange={handleAiModelChange}
           />
         )}
 

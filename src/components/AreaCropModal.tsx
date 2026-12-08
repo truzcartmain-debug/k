@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { AspectRatio, ClipCandidate, SplitRegionConfig, VideoProject } from '../types';
 import { formatTimecode } from '../utils/format';
-import { apiUrl } from '../lib/api';
+import { mediaUrl } from '../lib/api';
 
 interface AreaCropModalProps {
   project: VideoProject;
@@ -118,6 +118,7 @@ export function AreaCropModal({
     clamp(clip.splitRatio ?? 0.42, 0.25, 0.75)
   );
   const [isPlaying, setIsPlaying] = useState(false);
+  const [forceTranscodePreview, setForceTranscodePreview] = useState(false);
   const [previewTime, setPreviewTime] = useState(
     clamp(currentTime, clip.startTime, clip.endTime)
   );
@@ -166,10 +167,17 @@ export function AreaCropModal({
     [botSrcW, botSrcH, botPaneAR, bottomCrop]
   );
 
+  const getCropVideoUrl = (proj: VideoProject) =>
+    mediaUrl(
+      forceTranscodePreview
+        ? `/api/videos/${encodeURIComponent(proj.id)}/preview?forceTranscode=1`
+        : `/api/videos/${encodeURIComponent(proj.id)}/preview`
+    );
+
   // Sync preview frame across source & mini split preview videos when scrubbing/switching source
   useEffect(() => {
     const syncVid = (v: HTMLVideoElement | null, targetTime: number) => {
-      if (!v) return;
+      if (!v || v.readyState < 1) return;
       if (Math.abs(v.currentTime - targetTime) > 0.08) {
         v.currentTime = targetTime;
       }
@@ -516,14 +524,17 @@ export function AreaCropModal({
               >
                 <video
                   ref={sourceVideoRef}
-                  src={apiUrl(activeVideoProject.sourceUrl)}
+                  src={getCropVideoUrl(activeVideoProject)}
                   muted
                   playsInline
                   preload="auto"
                   onLoadedMetadata={() => {
-                    if (sourceVideoRef.current) {
+                    if (sourceVideoRef.current && Math.abs(sourceVideoRef.current.currentTime - previewTime) > 0.08) {
                       sourceVideoRef.current.currentTime = previewTime;
                     }
+                  }}
+                  onError={() => {
+                    if (!forceTranscodePreview) setForceTranscodePreview(true);
                   }}
                   onTimeUpdate={() => {
                     if (sourceVideoRef.current && !sourceVideoRef.current.paused) {
@@ -654,7 +665,7 @@ export function AreaCropModal({
               >
                 <video
                   ref={topMiniRef}
-                  src={apiUrl(project.sourceUrl)}
+                  src={getCropVideoUrl(project)}
                   muted
                   playsInline
                   preload="auto"
@@ -672,10 +683,8 @@ export function AreaCropModal({
               >
                 <video
                   ref={botMiniRef}
-                  src={apiUrl(
-                    useSeparateBottomVideo && secondaryProject
-                      ? secondaryProject.sourceUrl
-                      : project.sourceUrl
+                  src={getCropVideoUrl(
+                    useSeparateBottomVideo && secondaryProject ? secondaryProject : project
                   )}
                   muted
                   playsInline

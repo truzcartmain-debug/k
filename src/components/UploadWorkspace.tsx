@@ -13,6 +13,8 @@ import {
   Tv,
 } from 'lucide-react';
 import {
+  AiModelOption,
+  AiProviderStatus,
   AnalysisSettings,
   AspectRatio,
   AuthUser,
@@ -47,6 +49,10 @@ interface UploadWorkspaceProps {
   errorMessage: string | null;
   onDismissError: () => void;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
+  aiModels?: AiModelOption[];
+  aiModel?: string;
+  onAiModelChange?: (modelId: string) => void;
+  aiProviderStatus?: AiProviderStatus;
 }
 
 export function UploadWorkspace({
@@ -71,8 +77,14 @@ export function UploadWorkspace({
   errorMessage,
   onDismissError,
   fileInputRef,
+  aiModels = [],
+  aiModel = 'auto',
+  onAiModelChange,
+  aiProviderStatus,
 }: UploadWorkspaceProps) {
   const [isDragging, setIsDragging] = useState(false);
+  const [customSlugOpen, setCustomSlugOpen] = useState(false);
+  const [customSlugInput, setCustomSlugInput] = useState('');
   const dragDepth = useRef(0);
 
   const isBusy = Boolean(uploadProgress?.active || analyzingStage || sampleLoading);
@@ -105,6 +117,7 @@ export function UploadWorkspace({
 
   const durationOptions: Array<{ id: TargetDuration; label: string }> = [
     { id: 'auto', label: 'Auto (15–55s)' },
+    { id: '7-17s', label: '7s – 17s (Shorts)' },
     { id: 'short', label: 'Short (<30s)' },
     { id: 'medium', label: 'Medium (30–60s)' },
     { id: 'long', label: 'Long (60–90s)' },
@@ -346,7 +359,29 @@ export function UploadWorkspace({
                     <button
                       key={opt.id}
                       type="button"
-                      onClick={() => onSettingsChange({ ...settings, targetDuration: opt.id })}
+                      onClick={() => {
+                        if (opt.id === '7-17s') {
+                          onSettingsChange({
+                            ...settings,
+                            targetDuration: '7-17s',
+                            minDuration: 7,
+                            maxDuration: 17,
+                          });
+                        } else if (
+                          settings.targetDuration === '7-17s' &&
+                          settings.minDuration === 7 &&
+                          settings.maxDuration === 17
+                        ) {
+                          onSettingsChange({
+                            ...settings,
+                            targetDuration: opt.id,
+                            minDuration: 0,
+                            maxDuration: 0,
+                          });
+                        } else {
+                          onSettingsChange({ ...settings, targetDuration: opt.id });
+                        }
+                      }}
                       className={`px-3 py-2 rounded-lg text-xs font-medium text-left transition-colors cursor-pointer whitespace-nowrap border ${
                         active
                           ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
@@ -368,10 +403,11 @@ export function UploadWorkspace({
                   {settings.minDuration === 0 ? 'Auto' : `${settings.minDuration}s min`}
                 </span>
               </div>
-              <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+              <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
                 {[
                   { value: 0, label: 'Auto' },
                   { value: 5, label: '5s' },
+                  { value: 7, label: '7s' },
                   { value: 10, label: '10s' },
                   { value: 15, label: '15s' },
                   { value: 20, label: '20s' },
@@ -382,7 +418,62 @@ export function UploadWorkspace({
                     <button
                       key={opt.value}
                       type="button"
-                      onClick={() => onSettingsChange({ ...settings, minDuration: opt.value })}
+                      onClick={() => {
+                        const curMax = settings.maxDuration || 0;
+                        const nextMax = curMax > 0 && opt.value > curMax ? opt.value : curMax;
+                        onSettingsChange({
+                          ...settings,
+                          minDuration: opt.value,
+                          maxDuration: nextMax,
+                        });
+                      }}
+                      className={`px-2 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 rounded-lg text-xs font-mono text-center transition-colors cursor-pointer whitespace-nowrap tabular-nums border ${
+                        active
+                          ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                          : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Maximum Clip Length */}
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <label className="font-medium text-zinc-700">Maximum Clip Length</label>
+                <span className="font-mono text-zinc-950 font-semibold tabular-nums">
+                  {(settings.maxDuration || 0) === 0 ? 'Auto' : `${settings.maxDuration}s max`}
+                </span>
+              </div>
+              <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5">
+                {[
+                  { value: 0, label: 'Auto' },
+                  { value: 17, label: '17s' },
+                  { value: 25, label: '25s' },
+                  { value: 30, label: '30s' },
+                  { value: 45, label: '45s' },
+                  { value: 60, label: '60s' },
+                  { value: 90, label: '90s' },
+                ].map((opt) => {
+                  const active = (settings.maxDuration || 0) === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        const nextMin =
+                          opt.value > 0 && settings.minDuration > opt.value
+                            ? opt.value
+                            : settings.minDuration;
+                        onSettingsChange({
+                          ...settings,
+                          minDuration: nextMin,
+                          maxDuration: opt.value,
+                        });
+                      }}
                       className={`px-2 py-2 sm:py-1.5 min-h-[38px] sm:min-h-0 rounded-lg text-xs font-mono text-center transition-colors cursor-pointer whitespace-nowrap tabular-nums border ${
                         active
                           ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
@@ -495,6 +586,104 @@ export function UploadWorkspace({
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950 focus:bg-white"
               />
             </div>
+
+            {/* AI Model Selection */}
+            {onAiModelChange && (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <label htmlFor="ai-model-select" className="font-medium text-zinc-700">
+                    AI Model
+                  </label>
+                  {aiProviderStatus && (
+                    <span className="text-[11px] font-mono text-zinc-500">
+                      {aiProviderStatus.hasOpenRouterKey && aiProviderStatus.hasGeminiKey
+                        ? 'Gemini + OpenRouter'
+                        : aiProviderStatus.hasOpenRouterKey
+                        ? 'OpenRouter Ready'
+                        : aiProviderStatus.hasGeminiKey
+                        ? 'Gemini Ready'
+                        : 'No Key Configured'}
+                    </span>
+                  )}
+                </div>
+                {(() => {
+                  const presetIds = new Set(aiModels.map((m) => m.id));
+                  const isCustomOpenRouter =
+                    customSlugOpen || (aiModel !== 'auto' && !presetIds.has(aiModel));
+                  const selectValue = isCustomOpenRouter ? 'openrouter:custom' : aiModel;
+                  return (
+                    <div className="space-y-1.5">
+                      <select
+                        id="ai-model-select"
+                        value={selectValue}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          if (val === 'openrouter:custom') {
+                            setCustomSlugOpen(true);
+                            const existingSlug = aiModel.startsWith('openrouter:')
+                              ? aiModel.slice('openrouter:'.length)
+                              : 'google/gemini-2.5-pro';
+                            setCustomSlugInput(existingSlug);
+                          } else {
+                            setCustomSlugOpen(false);
+                            onAiModelChange(val);
+                          }
+                        }}
+                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
+                      >
+                        <option value="auto">Auto (Best Available)</option>
+                        <optgroup label="Gemini API">
+                          {aiModels
+                            .filter((m) => m.provider === 'gemini')
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                        </optgroup>
+                        <optgroup label="OpenRouter">
+                          {aiModels
+                            .filter((m) => m.provider === 'openrouter')
+                            .map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.label}
+                              </option>
+                            ))}
+                          <option value="openrouter:custom">
+                            OpenRouter · Custom Model ID...
+                          </option>
+                        </optgroup>
+                      </select>
+                      {isCustomOpenRouter && (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="text"
+                            aria-label="Custom OpenRouter model ID"
+                            value={customSlugInput}
+                            onChange={(e) => setCustomSlugInput(e.target.value)}
+                            placeholder="e.g. google/gemini-2.5-pro"
+                            className="flex-1 min-w-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-mono text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cleaned = customSlugInput.trim().replace(/^openrouter:/, '');
+                              if (cleaned) {
+                                onAiModelChange(`openrouter:${cleaned}`);
+                                setCustomSlugOpen(false);
+                              }
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold cursor-pointer shrink-0"
+                          >
+                            Apply
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
 
             {savedPresets.length > 0 && onSelectPresetId && (
               <div>

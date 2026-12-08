@@ -11,12 +11,111 @@ import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import { createGunzip } from "zlib";
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
+import { AsyncLocalStorage } from "async_hooks";
 
 const execFileAsync = promisify(execFile);
 
 let FFMPEG_BIN = "ffmpeg";
 const FFPROBE_BIN = "ffprobe";
 const RUNTIME_BIN_DIR = "/tmp/klipcut/bin";
+const RUNTIME_FONTS_DIR = "/tmp/klipcut/fonts";
+const RUNTIME_FONTS_CONF = "/tmp/klipcut/fonts.conf";
+let RESOLVED_FONTS_DIR: string | null = null;
+let RESOLVED_FONTCONFIG_FILE: string | null = null;
+let RESOLVED_FONTCONFIG_PATH: string | null = null;
+
+function collectFontFilesRecursive(dirPath: string, depth = 0): string[] {
+  if (depth > 4 || !fs.existsSync(dirPath)) return [];
+  const results: string[] = [];
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        results.push(...collectFontFilesRecursive(fullPath, depth + 1));
+      } else if (/\.(ttf|otf|ttc)$/i.test(entry.name)) {
+        results.push(fullPath);
+      }
+    }
+  } catch {
+    // ignore unreadable directories
+  }
+  return results;
+}
+
+function ensureFfmpegFonts(): void {
+  try {
+    fs.mkdirSync(RUNTIME_FONTS_DIR, { recursive: true });
+    const searchRoots = [
+      "/usr/share/fonts",
+      "/usr/local/share/fonts",
+      "/system/fonts",
+      path.resolve(process.cwd(), "public/fonts"),
+    ];
+    const seenNames = new Set<string>();
+    let linkedCount = 0;
+
+    for (const root of searchRoots) {
+      const files = collectFontFilesRecursive(root);
+      for (const srcPath of files) {
+        const base = path.basename(srcPath);
+        if (seenNames.has(base)) continue;
+        seenNames.add(base);
+        const destPath = path.join(RUNTIME_FONTS_DIR, base);
+        if (!fs.existsSync(destPath)) {
+          try {
+            fs.symlinkSync(srcPath, destPath);
+          } catch {
+            try {
+              fs.copyFileSync(srcPath, destPath);
+            } catch {
+              continue;
+            }
+          }
+        }
+        linkedCount++;
+      }
+    }
+
+    if (linkedCount > 0) {
+      RESOLVED_FONTS_DIR = RUNTIME_FONTS_DIR;
+    }
+
+    const systemFontsConf = "/etc/fonts/fonts.conf";
+    if (fs.existsSync(systemFontsConf)) {
+      RESOLVED_FONTCONFIG_FILE = systemFontsConf;
+      RESOLVED_FONTCONFIG_PATH = "/etc/fonts";
+    } else if (RESOLVED_FONTS_DIR) {
+      const confXml = [
+        '<?xml version="1.0"?>',
+        '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">',
+        "<fontconfig>",
+        `  <dir>${RUNTIME_FONTS_DIR}</dir>`,
+        '  <dir>/usr/share/fonts</dir>',
+        '  <cachedir>/tmp/klipcut/fontcache</cachedir>',
+        "</fontconfig>",
+        "",
+      ].join("\n");
+      fs.mkdirSync("/tmp/klipcut/fontcache", { recursive: true });
+      fs.writeFileSync(RUNTIME_FONTS_CONF, confXml, "utf-8");
+      RESOLVED_FONTCONFIG_FILE = RUNTIME_FONTS_CONF;
+      RESOLVED_FONTCONFIG_PATH = "/tmp/klipcut";
+    }
+  } catch (err) {
+    console.warn("Font discovery warning:", err instanceof Error ? err.message : err);
+  }
+}
+
+async function runFfmpeg(args: string[]) {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (RESOLVED_FONTCONFIG_FILE && !env.FONTCONFIG_FILE) {
+    env.FONTCONFIG_FILE = RESOLVED_FONTCONFIG_FILE;
+  }
+  if (RESOLVED_FONTCONFIG_PATH && !env.FONTCONFIG_PATH) {
+    env.FONTCONFIG_PATH = RESOLVED_FONTCONFIG_PATH;
+  }
+  return execFileAsync(FFMPEG_BIN, args, { env });
+}
 
 async function canRunBinary(bin: string, args: string[] = ["-version"]): Promise<boolean> {
   try {
@@ -28,6 +127,7 @@ async function canRunBinary(bin: string, args: string[] = ["-version"]): Promise
 }
 
 async function ensureFfmpegBinary(): Promise<void> {
+  ensureFfmpegFonts();
   if (await canRunBinary("ffmpeg")) {
     FFMPEG_BIN = "ffmpeg";
     return;
@@ -77,6 +177,7 @@ const EXPORTS_DB_PATH = path.join(WORK_ROOT, "exports.json");
 const PRESETS_DB_PATH = path.join(WORK_ROOT, "presets.json");
 const USERS_DB_PATH = path.join(WORK_ROOT, "users.json");
 const USER_DATA_DB_PATH = path.join(WORK_ROOT, "user_data.json");
+const AI_SETTINGS_DB_PATH = path.join(WORK_ROOT, "ai_settings.json");
 const SESSION_COOKIE_NAME = "klipcut_session";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
@@ -169,6 +270,9 @@ interface ClipCandidate {
     | "clean"
     | "neon"
     | "serif"
+    | "ae-crimson-halo"
+    | "ae-white-halo"
+    | "ae-ember-red"
     | "ae-glow"
     | "ae-amber"
     | "ae-cyan"
@@ -190,6 +294,10 @@ interface ClipCandidate {
     | "flip-in"
     | "slide-up"
     | "typewriter"
+    | "ae-ember-type"
+    | "ae-crimson-split"
+    | "ae-word-blur"
+    | "ae-glow-drift"
     | "ae-glow-fade"
     | "ae-grow"
     | "ae-bloom-grow"
@@ -216,6 +324,9 @@ interface ClipCandidate {
     | "bold-white"
     | "lime-box"
     | "minimal"
+    | "ae-crimson-halo"
+    | "ae-white-halo"
+    | "ae-ember-red"
     | "ae-glow"
     | "ae-amber"
     | "ae-cyan"
@@ -228,6 +339,10 @@ interface ClipCandidate {
     | "zoom-slam"
     | "glow"
     | "typewriter"
+    | "ae-ember-type"
+    | "ae-crimson-split"
+    | "ae-word-blur"
+    | "ae-glow-drift"
     | "ae-glow-fade"
     | "ae-grow"
     | "ae-bloom-grow"
@@ -334,12 +449,14 @@ interface ProjectInternal {
   analyzedAt?: string;
   analysisSettings?: {
     videoMode?: "standard" | "streamer";
-    targetDuration: "auto" | "short" | "medium" | "long";
+    targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration?: number;
+    maxDuration?: number;
     minClips?: number;
     maxClips: number;
     aspectRatio: "9:16" | "1:1" | "16:9";
     focusTopic: string;
+    aiModel?: string;
     autoApplyAiEdits?: boolean;
     autoSfx?: boolean;
   };
@@ -366,6 +483,9 @@ interface ExportRecord {
     | "clean"
     | "neon"
     | "serif"
+    | "ae-crimson-halo"
+    | "ae-white-halo"
+    | "ae-ember-red"
     | "ae-glow"
     | "ae-amber"
     | "ae-cyan"
@@ -634,6 +754,51 @@ function parseCookies(cookieHeader: string | undefined): Record<string, string> 
   return result;
 }
 
+function signMediaToken(userId: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ uid: userId, scope: "media", exp: Date.now() + SESSION_TTL_MS }),
+    "utf-8"
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", SESSION_SECRET).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyMediaToken(token: string): string | null {
+  if (!token || typeof token !== "string") return null;
+  const dotIdx = token.indexOf(".");
+  if (dotIdx <= 0) return null;
+  const payload = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  if (!payload || !sig) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac("sha256", SESSION_SECRET)
+      .update(payload)
+      .digest("base64url");
+    const sigBuf = Buffer.from(sig, "utf-8");
+    const expectedBuf = Buffer.from(expectedSig, "utf-8");
+    if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) {
+      return null;
+    }
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf-8")) as {
+      uid?: string;
+      scope?: string;
+      exp?: number;
+    };
+    if (
+      !parsed.uid ||
+      parsed.scope !== "media" ||
+      typeof parsed.exp !== "number" ||
+      Date.now() > parsed.exp
+    ) {
+      return null;
+    }
+    return parsed.uid;
+  } catch {
+    return null;
+  }
+}
+
 function resolveRequestAuth(req: express.Request): {
   user: UserRecord | null;
   viaCookieOnly: boolean;
@@ -654,6 +819,16 @@ function resolveRequestAuth(req: express.Request): {
     const user = uid ? usersById.get(uid) || null : null;
     if (user) {
       return { user, viaCookieOnly: true };
+    }
+  }
+  const isMediaRead =
+    (req.method === "GET" || req.method === "HEAD") &&
+    (req.originalUrl.startsWith("/api/videos/") || req.originalUrl.startsWith("/api/exports/"));
+  if (isMediaRead && typeof req.query?.mt === "string") {
+    const uid = verifyMediaToken(req.query.mt);
+    const user = uid ? usersById.get(uid) || null : null;
+    if (user) {
+      return { user, viaCookieOnly: false };
     }
   }
   return { user: null, viaCookieOnly: false };
@@ -729,19 +904,28 @@ function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettin
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const s = raw as Record<string, unknown>;
   const targetDuration =
-    s.targetDuration === "short" || s.targetDuration === "medium" || s.targetDuration === "long"
+    s.targetDuration === "7-17s" ||
+    s.targetDuration === "short" ||
+    s.targetDuration === "medium" ||
+    s.targetDuration === "long"
       ? s.targetDuration
       : "auto";
   const aspectRatio =
     s.aspectRatio === "1:1" || s.aspectRatio === "16:9" ? s.aspectRatio : "9:16";
+  const minDuration =
+    typeof s.minDuration === "number" ? Math.max(0, Math.min(120, s.minDuration)) : 0;
+  const rawMaxDuration =
+    typeof s.maxDuration === "number" ? Math.max(0, Math.min(180, s.maxDuration)) : 0;
   return {
     videoMode: s.videoMode === "streamer" ? "streamer" : "standard",
     targetDuration,
-    minDuration: typeof s.minDuration === "number" ? Math.max(0, Math.min(60, s.minDuration)) : 0,
+    minDuration,
+    maxDuration: rawMaxDuration > 0 && rawMaxDuration < minDuration ? minDuration : rawMaxDuration,
     minClips: typeof s.minClips === "number" ? Math.max(1, Math.min(10, s.minClips)) : 2,
     maxClips: typeof s.maxClips === "number" ? Math.max(1, Math.min(10, s.maxClips)) : 5,
     aspectRatio,
     focusTopic: typeof s.focusTopic === "string" ? s.focusTopic.slice(0, 200) : "",
+    aiModel: typeof s.aiModel === "string" ? sanitizeAiModel(s.aiModel) : undefined,
     autoApplyAiEdits: typeof s.autoApplyAiEdits === "boolean" ? s.autoApplyAiEdits : true,
     autoSfx: typeof s.autoSfx === "boolean" ? s.autoSfx : true,
   };
@@ -764,13 +948,178 @@ function checkAuthRateLimit(ip: string): boolean {
   return true;
 }
 
-function getAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    throw new Error("GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.");
+let geminiQuotaCooldownUntil = 0;
+
+interface AiModelOption {
+  id: string;
+  label: string;
+  provider: "auto" | "gemini" | "openrouter";
+  description: string;
+  supportsAudio: boolean;
+}
+
+const AI_MODEL_CATALOG: AiModelOption[] = [
+  {
+    id: "auto",
+    label: "Auto (Best Available)",
+    provider: "auto",
+    description: "Automatically picks the best configured provider and model",
+    supportsAudio: true,
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Flash",
+    provider: "gemini",
+    description: "Fast multimodal video, audio & caption alignment via Gemini API",
+    supportsAudio: true,
+  },
+  {
+    id: "gemini-3.1-flash-lite",
+    label: "Gemini 3.1 Flash Lite",
+    provider: "gemini",
+    description: "Ultra-fast, lightweight Gemini model for rapid edits",
+    supportsAudio: true,
+  },
+  {
+    id: "openrouter:google/gemini-2.5-flash",
+    label: "OpenRouter · Gemini 2.5 Flash",
+    provider: "openrouter",
+    description: "Fast multimodal audio + vision via OpenRouter",
+    supportsAudio: true,
+  },
+  {
+    id: "openrouter:google/gemini-2.5-pro",
+    label: "OpenRouter · Gemini 2.5 Pro",
+    provider: "openrouter",
+    description: "Highest-accuracy reasoning & subtitle alignment via OpenRouter",
+    supportsAudio: true,
+  },
+  {
+    id: "openrouter:google/gemini-2.5-flash-lite",
+    label: "OpenRouter · Gemini 2.5 Flash Lite",
+    provider: "openrouter",
+    description: "Low-cost rapid OpenRouter model",
+    supportsAudio: true,
+  },
+  {
+    id: "openrouter:openai/gpt-4o-audio-preview",
+    label: "OpenRouter · GPT-4o Audio",
+    provider: "openrouter",
+    description: "OpenAI multimodal audio preview via OpenRouter",
+    supportsAudio: true,
+  },
+];
+
+function sanitizeAiModel(raw: unknown): string {
+  if (typeof raw !== "string") return "auto";
+  const val = raw.trim().slice(0, 120);
+  if (!val || val === "auto") return "auto";
+  if (val === "gemini-4-hydrogen" || val === "gemini-3.1-flash-lite") return val;
+  if (val.startsWith("openrouter:")) {
+    const slug = val.slice("openrouter:".length).trim();
+    if (/^[a-zA-Z0-9._:/-]{3,100}$/.test(slug)) {
+      return `openrouter:${slug}`;
+    }
+  }
+  return "auto";
+}
+
+function loadActiveAiModel(): string {
+  try {
+    if (fs.existsSync(AI_SETTINGS_DB_PATH)) {
+      const parsed = JSON.parse(fs.readFileSync(AI_SETTINGS_DB_PATH, "utf-8")) as { selectedModel?: string };
+      if (parsed?.selectedModel) return sanitizeAiModel(parsed.selectedModel);
+    }
+  } catch {
+    // ignore corrupt config
+  }
+  return sanitizeAiModel(process.env.SELECTED_AI_MODEL || "auto");
+}
+
+let activeAiModel: string = loadActiveAiModel();
+
+function saveActiveAiModel(modelId: string): void {
+  activeAiModel = sanitizeAiModel(modelId);
+  try {
+    fs.writeFileSync(AI_SETTINGS_DB_PATH, JSON.stringify({ selectedModel: activeAiModel }, null, 2));
+  } catch {
+    // ignore write error
+  }
+}
+
+const aiModelContext = new AsyncLocalStorage<string>();
+
+function getModelRouting(overrideModel?: string): {
+  id: string;
+  provider: "auto" | "gemini" | "openrouter";
+  geminiModel?: string;
+  openRouterSlug?: string;
+} {
+  const id = sanitizeAiModel(overrideModel || aiModelContext.getStore() || activeAiModel);
+  if (id === "gemini-4-hydrogen" || id === "gemini-3.1-flash-lite") {
+    return { id, provider: "gemini", geminiModel: id };
+  }
+  if (id.startsWith("openrouter:")) {
+    return {
+      id,
+      provider: "openrouter",
+      openRouterSlug: id.slice("openrouter:".length).trim(),
+    };
+  }
+  return { id: "auto", provider: "auto" };
+}
+
+function getGeminiApiKey(): string | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") return null;
+  return apiKey;
+}
+
+function getOpenRouterApiKey(): string | null {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey || apiKey === "MY_OPENROUTER_API_KEY") return null;
+  return apiKey;
+}
+
+function getOpenRouterModel(overrideSlug?: string): string {
+  return (
+    overrideSlug?.trim() ||
+    getModelRouting().openRouterSlug ||
+    process.env.OPENROUTER_MODEL?.trim() ||
+    "google/gemini-2.5-flash"
+  );
+}
+
+function shouldPreferOpenRouter(): boolean {
+  const openRouterKey = getOpenRouterApiKey();
+  const routing = getModelRouting();
+  if (routing.provider === "openrouter") {
+    return true;
+  }
+  if (routing.provider === "gemini") {
+    return false;
+  }
+  if (!openRouterKey) return false;
+  const providerPref = process.env.AI_PROVIDER?.trim().toLowerCase();
+  if (providerPref === "gemini" && getGeminiApiKey() && Date.now() >= geminiQuotaCooldownUntil) {
+    return false;
+  }
+  return true;
+}
+
+function getAiClient(): GoogleGenAI | null {
+  const geminiKey = getGeminiApiKey();
+  const openRouterKey = getOpenRouterApiKey();
+  if (!geminiKey && !openRouterKey) {
+    throw new Error(
+      "No AI API key configured. Please add GEMINI_API_KEY or OPENROUTER_API_KEY in Settings > Secrets."
+    );
+  }
+  if (!geminiKey) {
+    return null;
   }
   return new GoogleGenAI({
-    apiKey,
+    apiKey: geminiKey,
     httpOptions: {
       timeout: 120000,
       headers: {
@@ -781,9 +1130,9 @@ function getAiClient() {
 }
 
 function getTtsAiClient() {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
-    throw new Error("GEMINI_API_KEY is not configured. Please add it in Settings > Secrets.");
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY is not configured for TTS.");
   }
   return new GoogleGenAI({
     apiKey,
@@ -833,26 +1182,39 @@ function formatGeminiError(err: unknown, fallback: string): string {
   } catch {
     // raw text
   }
+  const lower = `${raw} ${msg}`.toLowerCase();
+  if (lower.includes("openrouter")) {
+    if (raw.includes("401") || lower.includes("invalid") || lower.includes("unauthorized")) {
+      return "OpenRouter API key is invalid or unauthorized. Please verify OPENROUTER_API_KEY in Settings > Secrets.";
+    }
+    if (raw.includes("402") || lower.includes("credits") || lower.includes("insufficient")) {
+      return "OpenRouter account credits reached or exhausted. Add credits on OpenRouter or switch to a free/low-cost model in OPENROUTER_MODEL.";
+    }
+    if (raw.includes("429") || lower.includes("rate limit")) {
+      return "OpenRouter rate limit reached. Please wait a few seconds and try again.";
+    }
+    return msg || fallback;
+  }
   if (
     raw.includes("429") ||
     raw.includes("RESOURCE_EXHAUSTED") ||
-    msg.toLowerCase().includes("quota")
+    lower.includes("quota")
   ) {
-    return "Gemini API quota reached. Upgrade to a billing-enabled API key in Settings > Secrets to increase your quota, or open any uploaded video in Studio to create custom clips, edit text manually, and export MP4s directly.";
+    return "Gemini API quota reached. Upgrade to a billing-enabled GEMINI_API_KEY or add OPENROUTER_API_KEY in Settings > Secrets, or open any uploaded video in Studio to create custom clips, edit text manually, and export MP4s directly.";
   }
   if (
     raw.includes("503") ||
     raw.includes("UNAVAILABLE") ||
-    msg.toLowerCase().includes("high demand") ||
-    msg.toLowerCase().includes("overloaded")
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
   ) {
     return "AI servers are experiencing a temporary spike in demand. Please wait a few seconds and try again — or open your video in Studio to trim clips, edit captions, and export MP4s directly.";
   }
   if (
     raw.includes("504") ||
     raw.includes("DEADLINE_EXCEEDED") ||
-    msg.toLowerCase().includes("deadline") ||
-    msg.toLowerCase().includes("timed out")
+    lower.includes("deadline") ||
+    lower.includes("timed out")
   ) {
     return "AI analysis timed out on the server while processing the media. Please try again.";
   }
@@ -879,17 +1241,331 @@ function isQuotaError(err: unknown): boolean {
   );
 }
 
+function simplifySchemaForPrompt(schema: unknown, depth = 0): unknown {
+  if (!schema || typeof schema !== "object" || depth > 5) return schema;
+  const s = schema as Record<string, unknown>;
+  const rawType = typeof s.type === "string" ? s.type.toLowerCase() : "object";
+  if (rawType === "array") {
+    return [simplifySchemaForPrompt(s.items, depth + 1)];
+  }
+  if (rawType === "object" && s.properties && typeof s.properties === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(s.properties as Record<string, unknown>)) {
+      out[k] = simplifySchemaForPrompt(v, depth + 1);
+    }
+    return out;
+  }
+  return rawType;
+}
+
+function extractOpenRouterJsonText(rawText: string, expectsArray: boolean, expectsJson: boolean): string {
+  let cleaned = rawText.trim();
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  if (fenceMatch?.[1]) {
+    cleaned = fenceMatch[1].trim();
+  }
+  if (!expectsJson) return cleaned;
+
+  const tryParse = (str: string): unknown | undefined => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      return undefined;
+    }
+  };
+
+  let parsed = tryParse(cleaned);
+  if (parsed === undefined) {
+    const startIdx = expectsArray ? cleaned.indexOf("[") : cleaned.indexOf("{");
+    const endIdx = expectsArray ? cleaned.lastIndexOf("]") : cleaned.lastIndexOf("}");
+    if (startIdx >= 0 && endIdx > startIdx) {
+      const sliced = cleaned.slice(startIdx, endIdx + 1);
+      parsed = tryParse(sliced);
+      if (parsed !== undefined) cleaned = sliced;
+    }
+  }
+
+  if (expectsArray && parsed && !Array.isArray(parsed) && typeof parsed === "object") {
+    for (const val of Object.values(parsed as Record<string, unknown>)) {
+      if (Array.isArray(val)) {
+        return JSON.stringify(val);
+      }
+    }
+  }
+
+  if (parsed !== undefined) {
+    return JSON.stringify(parsed);
+  }
+  return cleaned;
+}
+
+type OpenRouterPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } }
+  | { type: "input_audio"; input_audio: { data: string; format: string } };
+
+function buildOpenRouterMessages(
+  contents: unknown,
+  schemaGuide: string | null,
+  includeAudio: boolean
+): { messages: Array<{ role: string; content: string | OpenRouterPart[] }>; hadAudio: boolean } {
+  let hadAudio = false;
+  const convertParts = (rawParts: unknown[]): OpenRouterPart[] => {
+    const out: OpenRouterPart[] = [];
+    for (const p of rawParts) {
+      if (!p || typeof p !== "object") continue;
+      const partObj = p as Record<string, unknown>;
+      if (typeof partObj.text === "string" && partObj.text.trim()) {
+        out.push({ type: "text", text: partObj.text });
+      } else if (partObj.inlineData && typeof partObj.inlineData === "object") {
+        const inline = partObj.inlineData as { mimeType?: string; data?: string };
+        const mime = String(inline.mimeType || "").toLowerCase();
+        const data = String(inline.data || "");
+        if (!data) continue;
+        if (mime.startsWith("image/")) {
+          out.push({ type: "image_url", image_url: { url: `data:${mime};base64,${data}` } });
+        } else if (mime.startsWith("audio/")) {
+          hadAudio = true;
+          if (includeAudio) {
+            const format = mime.includes("mp3") || mime.includes("mpeg") ? "mp3" : "wav";
+            out.push({ type: "input_audio", input_audio: { data, format } });
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const messages: Array<{ role: string; content: string | OpenRouterPart[] }> = [];
+  if (schemaGuide) {
+    messages.push({ role: "system", content: schemaGuide });
+  }
+
+  if (typeof contents === "string") {
+    messages.push({ role: "user", content: contents });
+  } else if (Array.isArray(contents)) {
+    for (const entry of contents) {
+      if (typeof entry === "string") {
+        messages.push({ role: "user", content: entry });
+      } else if (entry && typeof entry === "object") {
+        const obj = entry as { role?: string; parts?: unknown[] };
+        const role = obj.role === "model" ? "assistant" : obj.role || "user";
+        const converted = Array.isArray(obj.parts) ? convertParts(obj.parts) : [];
+        if (converted.length > 0) {
+          messages.push({ role, content: converted });
+        }
+      }
+    }
+  } else if (contents && typeof contents === "object") {
+    const obj = contents as { parts?: unknown[] };
+    const converted = Array.isArray(obj.parts) ? convertParts(obj.parts) : [];
+    messages.push({
+      role: "user",
+      content: converted.length > 0 ? converted : JSON.stringify(contents),
+    });
+  }
+
+  return { messages, hadAudio };
+}
+
+async function callOpenRouter(opts: {
+  contents: unknown;
+  config?: Record<string, unknown>;
+  requireAudio?: boolean;
+  preferredOpenRouterModel?: string;
+}): Promise<{ text: string }> {
+  const apiKey = getOpenRouterApiKey();
+  if (!apiKey) {
+    throw new Error("OPENROUTER_API_KEY is not configured in Settings > Secrets.");
+  }
+
+  const responseSchema = opts.config?.responseSchema as Record<string, unknown> | undefined;
+  const expectsJson = opts.config?.responseMimeType === "application/json" || Boolean(responseSchema);
+  const expectsArray =
+    typeof responseSchema?.type === "string" && responseSchema.type.toUpperCase() === "ARRAY";
+
+  const schemaGuide = expectsJson
+    ? `Return ONLY valid raw JSON (no markdown fences, no commentary). ${
+        expectsArray ? "The top-level value MUST be a JSON array." : "The top-level value MUST be a JSON object."
+      }${
+        responseSchema
+          ? ` Follow this exact JSON shape:\n${JSON.stringify(simplifySchemaForPrompt(responseSchema), null, 2)}`
+          : ""
+      }`
+    : null;
+
+  const preferredModel = getOpenRouterModel(opts.preferredOpenRouterModel);
+  const { hadAudio: promptHasAudio } = buildOpenRouterMessages(opts.contents, schemaGuide, true);
+  const mustIncludeAudio = Boolean(opts.requireAudio || promptHasAudio);
+
+  const modelCandidates = mustIncludeAudio
+    ? Array.from(
+        new Set([
+          preferredModel,
+          "google/gemini-2.5-flash",
+          "google/gemini-2.5-pro",
+          "google/gemini-2.5-flash-lite",
+          "openai/gpt-4o-audio-preview",
+        ])
+      ).filter((m) => m !== "openai/gpt-4o-mini")
+    : Array.from(
+        new Set([preferredModel, "google/gemini-2.5-flash", "google/gemini-2.5-flash-lite", "openai/gpt-4o-mini"])
+      );
+
+  let lastErr: unknown = null;
+  for (const model of modelCandidates) {
+    // NEVER drop audio for audio-bearing prompts (dropping audio causes hallucinated subtitles)
+    const audioAttempts = mustIncludeAudio ? [true] : [false];
+
+    for (const includeAudio of audioAttempts) {
+      const { messages } = buildOpenRouterMessages(opts.contents, schemaGuide, includeAudio);
+      const useJsonObjectFormat = expectsJson && !expectsArray;
+
+      for (const useResponseFormat of useJsonObjectFormat ? [true, false] : [false]) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 120000);
+        try {
+          const payload: Record<string, unknown> = {
+            model,
+            messages,
+            temperature: 0.15,
+          };
+          if (useResponseFormat) {
+            payload.response_format = { type: "json_object" };
+          }
+
+          const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              "Content-Type": "application/json",
+              "HTTP-Referer": "https://klipcut.studio",
+              "X-Title": "KlipCut Studio",
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal,
+          });
+
+          const rawBody = await resp.text();
+          if (!resp.ok) {
+            const err = new Error(`OpenRouter (${model}) HTTP ${resp.status}: ${rawBody.slice(0, 400)}`);
+            lastErr = err;
+            if (resp.status === 401 || resp.status === 402) {
+              throw err;
+            }
+            // Retry without response_format or try next audio-capable model if this model rejects it
+            if (resp.status === 400 || resp.status === 404 || resp.status === 422) {
+              continue;
+            }
+            break;
+          }
+
+          const parsedResp = JSON.parse(rawBody) as {
+            choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
+          };
+          const rawContent = parsedResp.choices?.[0]?.message?.content;
+          const contentText =
+            typeof rawContent === "string"
+              ? rawContent
+              : Array.isArray(rawContent)
+              ? rawContent.map((c) => c?.text || "").join("")
+              : "";
+
+          if (!contentText.trim()) {
+            lastErr = new Error(`OpenRouter (${model}) returned an empty response.`);
+            continue;
+          }
+
+          const extracted = extractOpenRouterJsonText(contentText, expectsArray, expectsJson);
+          if (expectsJson) {
+            try {
+              const parsedJson = JSON.parse(extracted);
+              if (expectsArray && !Array.isArray(parsedJson)) {
+                lastErr = new Error(`OpenRouter (${model}) did not return a JSON array.`);
+                continue;
+              }
+            } catch {
+              lastErr = new Error(`OpenRouter (${model}) returned invalid JSON.`);
+              continue;
+            }
+          }
+
+          return {
+            text: extracted,
+          };
+        } catch (err) {
+          lastErr = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes("HTTP 401") || msg.includes("HTTP 402")) {
+            throw err;
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+    }
+  }
+
+  throw lastErr instanceof Error ? lastErr : new Error("OpenRouter AI request failed.");
+}
+
 async function generateWithFallback(
-  ai: GoogleGenAI,
+  ai: GoogleGenAI | null,
   opts: {
     contents: unknown;
     config?: Record<string, unknown>;
     primaryModel?: string;
     fallbackModel?: string;
+    requireAudio?: boolean;
   }
 ) {
-  const primary = opts.primaryModel || "gemini-4-hydrogen";
-  const fallback = opts.fallbackModel || "gemini-3.1-flash-lite";
+  const hasOpenRouter = Boolean(getOpenRouterApiKey());
+  const routing = getModelRouting();
+
+  if (routing.provider === "openrouter") {
+    if (!hasOpenRouter) {
+      throw new Error(
+        "OPENROUTER_API_KEY is not configured in Settings > Secrets. Add your key or switch AI Model to Auto / Gemini."
+      );
+    }
+    return await callOpenRouter({
+      ...opts,
+      preferredOpenRouterModel: routing.openRouterSlug,
+    });
+  }
+
+  if (routing.provider === "auto" && hasOpenRouter && (!ai || shouldPreferOpenRouter() || Date.now() < geminiQuotaCooldownUntil)) {
+    try {
+      return await callOpenRouter(opts);
+    } catch (orErr) {
+      if (!ai || Date.now() < geminiQuotaCooldownUntil) {
+        throw orErr;
+      }
+      // Fall through to Gemini if available and not in cooldown
+    }
+  }
+
+  if (!ai) {
+    if (routing.provider === "gemini") {
+      throw new Error(
+        "GEMINI_API_KEY is not configured in Settings > Secrets. Add your key or switch AI Model to Auto / OpenRouter."
+      );
+    }
+    throw new Error(
+      "No AI API key configured. Please add GEMINI_API_KEY or OPENROUTER_API_KEY in Settings > Secrets."
+    );
+  }
+
+  const primary =
+    routing.provider === "gemini" && routing.geminiModel
+      ? routing.geminiModel
+      : opts.primaryModel || "gemini-4-hydrogen";
+  const fallback =
+    routing.provider === "gemini" && routing.geminiModel
+      ? routing.geminiModel === "gemini-3.1-flash-lite"
+        ? "gemini-4-hydrogen"
+        : "gemini-3.1-flash-lite"
+      : opts.fallbackModel || "gemini-3.1-flash-lite";
   const attempts: Array<{ model: string; waitMs: number; usePrimaryConfig: boolean; skipOnBusy?: boolean; fallbackRetry?: boolean }> = [
     { model: primary, waitMs: 0, usePrimaryConfig: true },
     { model: primary, waitMs: 900, usePrimaryConfig: true, skipOnBusy: true },
@@ -926,14 +1602,22 @@ async function generateWithFallback(
       const quotaHit = isQuotaError(err);
       if (quotaHit) {
         sawQuotaError = true;
+        geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
       }
       if (attempt.model === primary && (isHighDemandError(err) || quotaHit)) {
         sawBusyOnPrimary = true;
       }
       if (!isRetryableGeminiError(err)) {
+        if (hasOpenRouter) {
+          return await callOpenRouter(opts);
+        }
         throw err;
       }
     }
+  }
+
+  if (hasOpenRouter) {
+    return await callOpenRouter(opts);
   }
   throw lastErr;
 }
@@ -1049,6 +1733,19 @@ const MAX_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
 const fastStartChecked = new Set<string>();
 const fastStartInProgress = new Map<string, Promise<void>>();
 const previewTranscodeInProgress = new Map<string, Promise<string>>();
+const browserPlayableCache = new Map<string, boolean>();
+
+function inferVideoMimeType(filePath: string, declared?: string): string {
+  const clean = (declared || "").trim().toLowerCase();
+  if (clean.startsWith("video/") && clean !== "video/quicktime") {
+    return clean;
+  }
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".webm") return "video/webm";
+  if (ext === ".mov") return "video/quicktime";
+  if (ext === ".mkv") return "video/x-matroska";
+  return "video/mp4";
+}
 
 function isMp4MoovAfterMdat(filePath: string): boolean {
   let fd: number | null = null;
@@ -1137,10 +1834,14 @@ async function ensureFastStartMp4(filePath: string): Promise<void> {
 }
 
 async function isBrowserPlayableVideo(filePath: string): Promise<boolean> {
+  if (browserPlayableCache.has(filePath)) {
+    return browserPlayableCache.get(filePath)!;
+  }
   try {
     let fmt = "";
     let codec = "";
     let pix = "yuv420p";
+    let audioCodec: string | null = null;
     try {
       const { stdout } = await execFileAsync(FFPROBE_BIN, [
         "-v",
@@ -1156,10 +1857,12 @@ async function isBrowserPlayableVideo(filePath: string): Promise<boolean> {
         streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
       };
       const vStream = info.streams?.find((s) => s.codec_type === "video");
+      const aStream = info.streams?.find((s) => s.codec_type === "audio");
       if (!vStream) return false;
       fmt = (info.format?.format_name || "").toLowerCase();
       codec = (vStream.codec_name || "").toLowerCase();
       pix = (vStream.pix_fmt || "yuv420p").toLowerCase();
+      audioCodec = aStream?.codec_name ? aStream.codec_name.toLowerCase() : null;
     } catch (err) {
       if ((err as { code?: string })?.code !== "ENOENT") throw err;
       const parsed = await probeWithFfmpegStderr(filePath);
@@ -1170,8 +1873,19 @@ async function isBrowserPlayableVideo(filePath: string): Promise<boolean> {
     }
     const containerOk = fmt.includes("mp4") || fmt.includes("webm") || fmt.includes("mov");
     const codecOk = codec === "h264" || codec === "vp8" || codec === "vp9" || codec === "av1";
-    const pixOk = codec !== "h264" || pix === "yuv420p" || pix === "yuvj420p";
-    return containerOk && codecOk && pixOk;
+    const pixOk =
+      pix === "yuv420p" || pix === "yuvj420p" || (codec !== "h264" && !pix.includes("10"));
+    const audioOk =
+      !audioCodec ||
+      audioCodec === "aac" ||
+      audioCodec === "mp3" ||
+      audioCodec === "opus" ||
+      audioCodec === "vorbis" ||
+      audioCodec === "flac" ||
+      audioCodec === "mp4a";
+    const result = containerOk && codecOk && pixOk && audioOk;
+    browserPlayableCache.set(filePath, result);
+    return result;
   } catch {
     return true;
   }
@@ -1197,17 +1911,21 @@ async function ensurePreviewMp4(projectId: string, sourcePath: string): Promise<
           "-i",
           sourcePath,
           "-vf",
-          "scale='min(1280,iw)':-2,format=yuv420p",
+          "scale='min(1280,iw)':-2:flags=bilinear,format=yuv420p",
           "-c:v",
           "libx264",
           "-profile:v",
           "main",
           "-preset",
-          "superfast",
+          "ultrafast",
           "-crf",
           "23",
           "-c:a",
           "aac",
+          "-ac",
+          "2",
+          "-ar",
+          "44100",
           "-b:a",
           "128k",
           "-movflags",
@@ -1388,6 +2106,9 @@ function buildAssContent(opts: {
     | "clean"
     | "neon"
     | "serif"
+    | "ae-crimson-halo"
+    | "ae-white-halo"
+    | "ae-ember-red"
     | "ae-glow"
     | "ae-amber"
     | "ae-cyan"
@@ -1409,6 +2130,10 @@ function buildAssContent(opts: {
     | "flip-in"
     | "slide-up"
     | "typewriter"
+    | "ae-ember-type"
+    | "ae-crimson-split"
+    | "ae-word-blur"
+    | "ae-glow-drift"
     | "ae-glow-fade"
     | "ae-grow"
     | "ae-bloom-grow"
@@ -1437,6 +2162,9 @@ function buildAssContent(opts: {
     | "bold-white"
     | "lime-box"
     | "minimal"
+    | "ae-crimson-halo"
+    | "ae-white-halo"
+    | "ae-ember-red"
     | "ae-glow"
     | "ae-amber"
     | "ae-cyan"
@@ -1449,6 +2177,10 @@ function buildAssContent(opts: {
     | "zoom-slam"
     | "glow"
     | "typewriter"
+    | "ae-ember-type"
+    | "ae-crimson-split"
+    | "ae-word-blur"
+    | "ae-glow-drift"
     | "ae-glow-fade"
     | "ae-grow"
     | "ae-bloom-grow"
@@ -1473,11 +2205,59 @@ function buildAssContent(opts: {
   pinnedTag?: string;
   watermark?: WatermarkConfig;
 }) {
+  const normalizeServerAeStyle = (s?: string): string => {
+    switch (s) {
+      case "ae-glow":
+      case "ae-cyan":
+        return "ae-white-halo";
+      case "ae-amber":
+      case "ae-violet":
+      case "ae-emerald":
+      case "ae-crimson":
+        return "ae-crimson-halo";
+      default:
+        return s || "hormozi";
+    }
+  };
+  const normalizeServerAeAnim = (a?: string): string => {
+    switch (a) {
+      case "ae-char-wave":
+        return "ae-ember-type";
+      case "ae-glitch":
+      case "ae-swirl-in":
+        return "ae-crimson-split";
+      case "ae-word-snap":
+      case "ae-wipe-reveal":
+      case "ae-skew-wipe":
+      case "ae-cinematic-fade":
+        return "ae-word-blur";
+      case "ae-glow-fade":
+      case "ae-grow":
+      case "ae-bloom-grow":
+      case "ae-tracking":
+      case "ae-drip-glow":
+        return "ae-glow-drift";
+      default:
+        return a || "word-pop";
+    }
+  };
+  const getServerCrimsonSplitIdx = (words: string[], emphasisLower?: string): number => {
+    if (words.length <= 1) return words.length;
+    if (emphasisLower) {
+      const idx = words.findIndex((w) => {
+        const clean = w.replace(/[^a-z0-9']/gi, "").toLowerCase();
+        return clean === emphasisLower || w.toLowerCase().includes(emphasisLower);
+      });
+      if (idx > 0) return idx;
+    }
+    return Math.max(1, Math.ceil(words.length * 0.55));
+  };
+
   const {
     outW,
     outH,
-    style,
-    animation,
+    style: rawStyle,
+    animation: rawAnimation,
     mode,
     offset,
     position,
@@ -1486,8 +2266,8 @@ function buildAssContent(opts: {
     clipEnd,
     captions,
     onScreenTextEnabled = false,
-    onScreenTextStyle = "white-box",
-    onScreenTextAnimation = "none",
+    onScreenTextStyle: rawOsStyle = "white-box",
+    onScreenTextAnimation: rawOsAnim = "none",
     onScreenTextPosition = "top",
     onScreenTextX,
     onScreenTextY,
@@ -1498,6 +2278,11 @@ function buildAssContent(opts: {
     pinnedTag = "",
     watermark,
   } = opts;
+  const style = normalizeServerAeStyle(rawStyle);
+  const animation = normalizeServerAeAnim(rawAnimation);
+  const onScreenTextStyle = normalizeServerAeStyle(rawOsStyle);
+  const onScreenTextAnimation = normalizeServerAeAnim(rawOsAnim);
+
   const alignment = position === "top" ? 8 : position === "middle" ? 5 : 2;
   const marginV =
     position === "middle"
@@ -1520,13 +2305,28 @@ function buildAssContent(opts: {
   let outline = 4;
   let shadow = 2;
 
-  const AE_ASS_PALETTE: Record<string, { core: string; glowPrimary: string; glowOutline: string }> = {
-    "ae-glow": { core: "&H00FFFFFF", glowPrimary: "&H99FFFFFF", glowOutline: "&H72FFFFFF" },
-    "ae-amber": { core: "&H008AFDE6", glowPrimary: "&H9924BBFB", glowOutline: "&H720B9EF5" },
-    "ae-cyan": { core: "&H00FCF3A5", glowPrimary: "&H99EED322", glowOutline: "&H72FFE500" },
-    "ae-violet": { core: "&H00FCABF0", glowPrimary: "&H99EF46D9", glowOutline: "&H72F755A8" },
-    "ae-emerald": { core: "&H00ACEF86", glowPrimary: "&H9980DE4A", glowOutline: "&H725EC522" },
-    "ae-crimson": { core: "&H00A5A5FC", glowPrimary: "&H997171F8", glowOutline: "&H724444EF" },
+  const AE_ASS_PALETTE: Record<
+    string,
+    { core: string; accent: string; glowPrimary: string; glowOutline: string }
+  > = {
+    "ae-white-halo": {
+      core: "&H00FFFFFF",
+      accent: "&H00FFFFFF",
+      glowPrimary: "&H78FFFFFF",
+      glowOutline: "&H58FFFFFF",
+    },
+    "ae-crimson-halo": {
+      core: "&H00FFFFFF",
+      accent: "&H003B3BFF", // #FF3B3B in BGR
+      glowPrimary: "&H78FFFFFF",
+      glowOutline: "&H58FFFFFF",
+    },
+    "ae-ember-red": {
+      core: "&H003B3BFF",
+      accent: "&H003B3BFF",
+      glowPrimary: "&H783B3BFF",
+      glowOutline: "&H583B3BFF",
+    },
   };
   const capAePalette = AE_ASS_PALETTE[style];
   const osAePalette = AE_ASS_PALETTE[onScreenTextStyle];
@@ -1575,12 +2375,12 @@ function buildAssContent(opts: {
     fontName = "Noto Sans";
     bold = -1;
     primaryColor = capAePalette.core;
-    highlightAss = capAePalette.core;
-    outlineColor = capAePalette.core;
-    backColor = "&H00000000";
+    highlightAss = capAePalette.accent;
+    outlineColor = "&H00000000";
+    backColor = "&H66000000";
     borderStyle = 1;
     outline = 0;
-    shadow = 0;
+    shadow = Math.max(1, Math.round(1.6 * scaleFactor));
   }
 
   // OnScreen Text Style parameters
@@ -1630,11 +2430,11 @@ function buildAssContent(opts: {
     osShadow = 0;
   } else if (osAePalette) {
     osPrimary = osAePalette.core;
-    osOutlineCol = osAePalette.core;
-    osBackCol = "&H00000000";
+    osOutlineCol = "&H00000000";
+    osBackCol = "&H66000000";
     osBorderStyle = 1;
     osOutline = 0;
-    osShadow = 0;
+    osShadow = Math.max(1, Math.round(1.6 * scaleFactor));
   }
 
   const stampFontSize = Math.round(92 * scaleFactor);
@@ -1710,6 +2510,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     end: number;
   }
 
+  function toGlowLayerText(text: string): string {
+    return text
+      .replace(/\\blur[0-9.]+/g, "\\blur11")
+      .replace(/\\1a&H00&/g, "\\1a&H48&")
+      .replace(/\\3a&H00&/g, "\\3a&H38&")
+      .replace(/\\1c&H3B3BFF&/g, "\\1c&H3B3BFF&\\3c&H3B3BFF&")
+      .replace(/\\c&H3B3BFF&/g, "\\c&H3B3BFF&\\3c&H3B3BFF&");
+  }
+
   function resolveBeatWordTimings(
     beat: CaptionBeat,
     words: string[],
@@ -1722,16 +2531,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     const relEnd = clamp(beat.end + offsetVal - clipStartVal, relStart + 0.04, clipDur);
 
     if (Array.isArray(beat.words) && beat.words.length === words.length && words.length > 0) {
-      const out: ResolvedWordTiming[] = [];
-      let cursor = 0;
-      for (let i = 0; i < words.length; i++) {
-        const rawW = beat.words[i];
-        const wStart = clamp(Number(rawW.start) + offsetVal - clipStartVal, cursor, clipDur);
-        const wEnd = clamp(Number(rawW.end) + offsetVal - clipStartVal, wStart + 0.04, clipDur);
-        out.push({ text: words[i], start: wStart, end: wEnd });
-        cursor = wEnd;
+      const firstRawStart = Number(beat.words[0]?.start);
+      const lastRawEnd = Number(beat.words[beat.words.length - 1]?.end);
+      const hasSaneRange =
+        Number.isFinite(firstRawStart) &&
+        Number.isFinite(lastRawEnd) &&
+        lastRawEnd > beat.start - 0.5 &&
+        firstRawStart < beat.end + 0.5;
+      if (hasSaneRange) {
+        const out: ResolvedWordTiming[] = [];
+        let cursor = relStart;
+        for (let i = 0; i < words.length; i++) {
+          const rawW = beat.words[i];
+          const wStart = clamp(Number(rawW.start) + offsetVal - clipStartVal, cursor, clipDur);
+          const wEnd = clamp(Number(rawW.end) + offsetVal - clipStartVal, wStart + 0.04, clipDur);
+          out.push({ text: words[i], start: wStart, end: wEnd });
+          cursor = wEnd;
+        }
+        const totalSpan = (out[out.length - 1]?.end ?? 0) - (out[0]?.start ?? 0);
+        if (totalSpan >= Math.min(0.12, (relEnd - relStart) * 0.5)) {
+          return out;
+        }
       }
-      return out;
     }
 
     const beatDurSec = Math.max(0.08, relEnd - relStart);
@@ -1781,9 +2602,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         Boolean(osAePalette) ||
         (onScreenTextStyle !== "white-box" &&
           onScreenTextStyle !== "lime-box" &&
-          (onScreenTextAnimation === "ae-glow-fade" ||
-            onScreenTextAnimation === "ae-bloom-grow" ||
-            onScreenTextAnimation === "ae-drip-glow"));
+          (onScreenTextAnimation === "ae-ember-type" ||
+            onScreenTextAnimation === "ae-crimson-split" ||
+            onScreenTextAnimation === "ae-word-blur" ||
+            onScreenTextAnimation === "ae-glow-drift"));
+      const osFinalHex = onScreenTextStyle === "ae-ember-red" ? "&H3B3BFF&" : "&HFFFFFF&";
+
       if (onScreenTextAnimation === "pop") {
         osFormatted = `${osPosTag}{\\fscx76\\fscy76\\fad(60,60)\\t(0,95,\\fscx108\\fscy108)\\t(95,175,\\fscx100\\fscy100)}${osFormatted}`;
       } else if (onScreenTextAnimation === "slide-up") {
@@ -1795,60 +2619,57 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         osFormatted = `${osPosTag}{\\fad(90,70)\\blur3\\t(0,220,\\blur0\\3c${highlightAss}&)}${osFormatted}`;
       } else if (onScreenTextAnimation === "fade-in") {
         osFormatted = `${osPosTag}{\\fad(320,160)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-grow") {
-        osFormatted = `${osPosTag}{\\fad(240,140)\\fscx84\\fscy84\\t(0,360,0.4,\\fscx100\\fscy100)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-glow-fade") {
-        osFormatted = `${osPosTag}{\\fad(360,180)\\fscx90\\fscy90\\blur6\\t(0,420,0.4,\\fscx100\\fscy100\\blur0.4)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-bloom-grow") {
-        osFormatted = `${osPosTag}{\\fad(280,140)\\fscx80\\fscy80\\blur8\\t(0,360,0.35,\\fscx103\\fscy103\\blur1)\\t(360,600,\\fscx100\\fscy100\\blur0.4)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-tracking") {
-        osFormatted = `${osPosTag}{\\fad(280,140)\\fscx88\\fscy88\\fsp-3\\t(0,440,0.4,\\fscx100\\fscy100\\fsp3)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-char-wave") {
-        const chars = Array.from(cleanText);
-        const stepMs = 24;
-        const osRise = Math.round(14 * scaleFactor);
-        osFormatted =
-          `{\\an5\\move(${osPosX},${osPosY + osRise},${osPosX},${osPosY},0,260)}` +
-          chars
-            .map((ch, ci) => {
-              if (ch === " ") return " ";
-              const cStart = Math.min(ci, 36) * stepMs;
-              const cEnd = cStart + 180;
-              return `{\\1a&HFF&\\3a&HFF&\\blur5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(ch)}`;
-            })
-            .join("");
-      } else if (onScreenTextAnimation === "ae-swirl-in") {
-        osFormatted = `${osPosTag}{\\frz-14\\fscx132\\fscy132\\blur6\\alpha&HAA&\\t(0,260,0.4,\\frz2\\fscx97\\fscy97\\blur0.4\\alpha&H00&)\\t(260,380,\\frz0\\fscx100\\fscy100)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-skew-wipe") {
-        osFormatted = `${osPosTag}{\\fax0.34\\fscx132\\fscy92\\fsp4\\blur5\\alpha&HAA&\\t(0,220,0.35,\\fax-0.04\\fscx98\\fscy101\\fsp0\\blur0\\alpha&H00&)\\t(220,340,\\fax0\\fscx100\\fscy100)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-glitch") {
-        osFormatted = `${osPosTag}{\\alpha&HFF&\\fscx108\\t(0,35,\\alpha&H15&)\\t(35,65,\\alpha&HCC&)\\t(65,105,\\alpha&H00&)\\t(105,135,\\alpha&H99&)\\t(135,180,\\alpha&H00&\\fscx100)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-wipe-reveal") {
+      } else if (onScreenTextAnimation === "ae-ember-type") {
         const osWords = cleanText.split(/\s+/).filter(Boolean);
-        const revealTotalMs = Math.min(700, Math.round(osSpan * 350));
+        const splitIdx =
+          onScreenTextStyle === "ae-crimson-halo" ? getServerCrimsonSplitIdx(osWords) : osWords.length;
+        let charIdx = 0;
+        osFormatted =
+          osPosTag +
+          osWords
+            .map((w, wi) => {
+              const wTargetCol =
+                onScreenTextStyle === "ae-ember-red" || wi >= splitIdx ? "&H3B3BFF&" : osFinalHex;
+              return Array.from(w)
+                .map((ch) => {
+                  const cStart = Math.min(charIdx++, 40) * 22;
+                  const cEnd = cStart + 180;
+                  return `{\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${wTargetCol}\\3c${wTargetCol}\\blur0.2)}${escapeAssText(ch)}`;
+                })
+                .join("");
+            })
+            .join(" ");
+      } else if (onScreenTextAnimation === "ae-crimson-split") {
+        const osWords = cleanText.split(/\s+/).filter(Boolean);
+        const splitIdx = getServerCrimsonSplitIdx(osWords);
+        const revealTotalMs = Math.min(820, Math.round(osSpan * 360));
         osFormatted =
           osPosTag +
           osWords
             .map((w, wi) => {
               const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
-              return `{\\1a&HFF&\\3a&HFF&\\blur7\\t(${stepMs},${stepMs + 130},\\1a&H00&\\3a&H00&\\blur0.4)}${escapeAssText(w)}`;
+              const isCrimson = onScreenTextStyle === "ae-ember-red" || wi >= splitIdx;
+              const colTag = isCrimson ? "\\1c&H3B3BFF&\\3c&H3B3BFF&" : "\\1c&HFFFFFF&\\3c&HFFFFFF&";
+              return `{${colTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 165},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
             })
             .join(" ");
-      } else if (onScreenTextAnimation === "ae-word-snap") {
+      } else if (onScreenTextAnimation === "ae-word-blur") {
         const osWords = cleanText.split(/\s+/).filter(Boolean);
-        const revealTotalMs = Math.min(1200, Math.round(osSpan * 420));
+        const splitIdx =
+          onScreenTextStyle === "ae-crimson-halo" ? getServerCrimsonSplitIdx(osWords) : osWords.length;
+        const revealTotalMs = Math.min(850, Math.round(osSpan * 380));
         osFormatted =
           osPosTag +
           osWords
             .map((w, wi) => {
               const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
-              return `{\\1a&HFF&\\3a&HFF&\\fscx122\\fscy122\\blur3\\t(${stepMs},${stepMs + 95},\\1a&H00&\\3a&H00&\\fscx100\\fscy100\\blur0)}${escapeAssText(w)}`;
+              const isCrimson = onScreenTextStyle === "ae-ember-red" || wi >= splitIdx;
+              const colTag = isCrimson ? "\\1c&H3B3BFF&\\3c&H3B3BFF&" : "\\1c&HFFFFFF&\\3c&HFFFFFF&";
+              return `{${colTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 150},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
             })
             .join(" ");
-      } else if (onScreenTextAnimation === "ae-cinematic-fade") {
-        osFormatted = `${osPosTag}{\\fad(360,160)\\fscx90\\fscy90\\blur10\\fsp-1\\t(0,550,0.45,\\fscx103\\fscy103\\blur0.4\\fsp2)}${osFormatted}`;
-      } else if (onScreenTextAnimation === "ae-drip-glow") {
-        osFormatted = `${osPosTag}{\\fad(200,110)\\fscx92\\fscy138\\blur5\\t(0,220,0.4,\\fscx103\\fscy96\\blur1)\\t(220,360,\\fscx100\\fscy100\\blur0.4)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-glow-drift") {
+        osFormatted = `${osPosTag}{\\fad(280,140)\\fscx97\\fscy97\\blur5.5\\t(0,360,0.4,\\fscx100\\fscy100\\blur0.2)}${osFormatted}`;
       } else if (onScreenTextAnimation === "typewriter") {
         const osWords = cleanText.split(/\s+/).filter(Boolean);
         const revealTotalMs = Math.min(1600, Math.round(osSpan * 450));
@@ -1861,12 +2682,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             })
             .join(" ");
       } else {
-        osFormatted = `${osPosTag}${osFormatted}`;
+        if (onScreenTextStyle === "ae-crimson-halo") {
+          const osWords = cleanText.split(/\s+/).filter(Boolean);
+          const splitIdx = getServerCrimsonSplitIdx(osWords);
+          osFormatted =
+            osPosTag +
+            osWords
+              .map((w, wi) =>
+                wi >= splitIdx
+                  ? `{\\1c&H3B3BFF&\\3c&H3B3BFF&}${escapeAssText(w)}`
+                  : `{\\1c&HFFFFFF&\\3c&HFFFFFF&}${escapeAssText(w)}`
+              )
+              .join(" ");
+        } else {
+          osFormatted = `${osPosTag}${osFormatted}`;
+        }
       }
 
       if (emitOsGlow) {
         lines.push(
-          `Dialogue: 1,${formatAssTime(relStart)},${formatAssTime(relEnd)},OnScreenGlow,,0,0,0,,{\\blur11}${osFormatted}`
+          `Dialogue: 1,${formatAssTime(relStart)},${formatAssTime(relEnd)},OnScreenGlow,,0,0,0,,{\\blur11}${toGlowLayerText(osFormatted)}`
         );
       }
       lines.push(
@@ -1990,8 +2825,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         style === "hormozi" ||
         style === "speed-viral" ||
         style === "reaction-pop" ||
-        style === "neon" ||
-        Boolean(capAePalette)
+        style === "neon"
           ? beat.text.toUpperCase()
           : beat.text
       ).trim();
@@ -2051,53 +2885,57 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(35,0)}${escapeAssText(wt.text)}`;
           } else if (animation === "fade-in") {
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(180,90)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-grow") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx84\\fscy84\\t(0,240,0.4,\\fscx100\\fscy100)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-glow-fade") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(220,100)\\fscx90\\fscy90\\blur6\\t(0,260,0.4,\\fscx100\\fscy100\\blur0.4)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-bloom-grow") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(180,90)\\fscx80\\fscy80\\blur8\\t(0,220,0.35,\\fscx104\\fscy104\\blur1)\\t(220,380,\\fscx100\\fscy100\\blur0.4)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-tracking") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(180,90)\\fscx88\\fscy88\\fsp-2\\t(0,260,0.4,\\fscx100\\fscy100\\fsp2)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-char-wave") {
+          } else if (animation === "ae-ember-type") {
             const chars = Array.from(wt.text);
-            const prefix = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fscx86\\fscy86\\t(0,180,\\fscx100\\fscy100)}`;
-            formattedWord =
-              prefix +
-              chars
-                .map((ch, ci) => {
-                  const cStart = Math.min(ci, 24) * 20;
-                  return `{\\1a&HFF&\\3a&HFF&\\blur4\\t(${cStart},${cStart + 120},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(ch)}`;
-                })
-                .join("");
-          } else if (animation === "ae-swirl-in") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\frz-12\\fscx128\\fscy128\\blur5\\alpha&HAA&\\t(0,180,0.4,\\frz2\\fscx97\\fscy97\\blur0.3\\alpha&H00&)\\t(180,260,\\frz0\\fscx100\\fscy100)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-skew-wipe") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fax0.32\\fscx128\\fscy92\\blur4\\alpha&H99&\\t(0,160,0.35,\\fax0\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-glitch") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\alpha&HFF&\\fscx108\\t(0,30,\\alpha&H15&)\\t(30,55,\\alpha&HCC&)\\t(55,95,\\alpha&H00&)\\t(95,125,\\alpha&H88&)\\t(125,160,\\alpha&H00&\\fscx100)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-wipe-reveal") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\1a&HFF&\\3a&HFF&\\blur6\\t(0,160,\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-word-snap") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fscx122\\fscy122\\blur3\\alpha&H88&\\t(0,95,\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-cinematic-fade") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(240,100)\\fscx90\\fscy90\\blur8\\t(0,280,0.45,\\fscx102\\fscy102\\blur0.3)}${escapeAssText(wt.text)}`;
-          } else if (animation === "ae-drip-glow") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx92\\fscy134\\blur4\\t(0,170,0.4,\\fscx102\\fscy97\\blur0.8)\\t(170,260,\\fscx100\\fscy100\\blur0.3)}${escapeAssText(wt.text)}`;
+            const targetCol =
+              speedMeta?.color
+                ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+                : style === "ae-ember-red" || isEmph
+                ? "&H3B3BFF&"
+                : "&HFFFFFF&";
+            formattedWord = chars
+              .map((ch, ci) => {
+                const cStart = Math.min(ci, 24) * 22;
+                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5\\t(${cStart},${cStart + 150},\\1a&H00&\\3a&H00&\\1c${targetCol}\\3c${targetCol}\\blur0.2)}${escapeAssText(ch)}`;
+              })
+              .join("");
+          } else if (animation === "ae-crimson-split") {
+            const targetCol =
+              speedMeta?.color
+                ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+                : style === "ae-ember-red" || isEmph || i % 2 === 1
+                ? "&H3B3BFF&"
+                : "&HFFFFFF&";
+            formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}\\3c${targetCol}\\blur6\\t(0,145,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-word-blur") {
+            const targetCol =
+              speedMeta?.color
+                ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+                : style === "ae-ember-red" || isEmph
+                ? "&H3B3BFF&"
+                : "&HFFFFFF&";
+            formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}\\3c${targetCol}\\blur6\\t(0,135,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-glow-drift") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\blur5\\t(0,220,0.4,\\fscx100\\fscy100\\blur0.2)}${escapeAssText(wt.text)}`;
           }
+          const singleWordSplitPrefix =
+            customSplitY !== null && animation !== "slide-up"
+              ? `{\\pos(${centerX},${targetY})}`
+              : "";
           const emitWordGlow =
             Boolean(capAePalette) ||
             (style !== "clean" &&
-              (animation === "ae-glow-fade" ||
-                animation === "ae-bloom-grow" ||
-                animation === "ae-drip-glow"));
+              (animation === "ae-ember-type" ||
+                animation === "ae-crimson-split" ||
+                animation === "ae-word-blur" ||
+                animation === "ae-glow-drift"));
           if (emitWordGlow) {
             lines.push(
-              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},DefaultGlow,,0,0,0,,{\\blur11}${formattedWord}`
+              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},DefaultGlow,,0,0,0,,{\\blur11}${singleWordSplitPrefix}${toGlowLayerText(formattedWord)}`
             );
           }
           lines.push(
-            `Dialogue: ${emitWordGlow ? 1 : 0},${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${formattedWord}`
+            `Dialogue: ${emitWordGlow ? 1 : 0},${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${singleWordSplitPrefix}${formattedWord}`
           );
           lastSingleWordEnd = wEnd;
         }
@@ -2241,8 +3079,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             return `{${colorTag}\\1a&HFF&\\3a&HFF&\\4a&HFF&\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\4a&H00&)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
-      } else if (animation === "ae-char-wave") {
+      } else if (animation === "ae-ember-type") {
         let charIdx = 0;
+        const splitIdx =
+          style === "ae-crimson-halo"
+            ? getServerCrimsonSplitIdx(wordTimings.map((w) => w.text), emphasisLower)
+            : wordTimings.length;
         formatted = wordTimings
           .map((wt, wi) => {
             const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
@@ -2252,24 +3094,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const speedMeta = isSpeedStyle
               ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
               : null;
-            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
+            const isCrimsonClause = style === "ae-crimson-halo" && wi >= splitIdx;
+            const targetCol = speedMeta
+              ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+              : style === "ae-ember-red" || isCrimsonClause || isEmph
+              ? "&H3B3BFF&"
+              : "&HFFFFFF&";
             const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
-            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
             const chars = Array.from(wt.text);
             return chars
               .map((ch) => {
-                const cStart = Math.min(charIdx++, 36) * 22;
-                const cEnd = cStart + 160;
-                return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(ch)}`;
+                const cStart = Math.min(charIdx++, 42) * 22;
+                const cEnd = cStart + 170;
+                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${targetCol}\\3c${targetCol}\\blur0.2)}${escapeAssText(ch)}`;
               })
               .join("");
           })
           .join(" ");
-        const yOffset = Math.round(14 * scaleFactor);
-        if (customSplitY === null) {
-          formatted = `{\\an${alignment}\\move(${centerX},${targetY + yOffset},${centerX},${targetY},0,260)}${formatted}`;
-        }
-      } else if (animation === "ae-swirl-in") {
+      } else if (animation === "ae-crimson-split") {
+        const splitIdx = getServerCrimsonSplitIdx(wordTimings.map((w) => w.text), emphasisLower);
         formatted = wordTimings
           .map((wt, wi) => {
             const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
@@ -2279,50 +3122,42 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const speedMeta = isSpeedStyle
               ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
               : null;
-            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
-            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
-            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
-            const wStartMs = Math.min(wi * 55, 220);
-            const wRevealMs = wStartMs + 220;
-            return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
-          })
-          .join(" ");
-        formatted = `{\\frz-14\\fscx130\\fscy130\\t(0,260,0.4,\\frz2\\fscx97\\fscy97)\\t(260,380,\\frz0\\fscx100\\fscy100)}${formatted}`;
-      } else if (animation === "ae-wipe-reveal") {
-        formatted = wordTimings
-          .map((wt, wi) => {
-            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
-            const isEmph = Boolean(
-              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
-            );
-            const speedMeta = isSpeedStyle
-              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
-              : null;
-            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
-            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
-            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
-            const wStartMs = Math.round((wi / Math.max(1, wordTimings.length)) * 280);
-            const wEndMs = wStartMs + 140;
-            return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur7\\t(${wStartMs},${wEndMs},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
-          })
-          .join(" ");
-      } else if (animation === "ae-word-snap") {
-        formatted = wordTimings
-          .map((wt, wi) => {
-            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
-            const isEmph = Boolean(
-              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
-            );
-            const speedMeta = isSpeedStyle
-              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
-              : null;
-            const restColor = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
-            const hitColor = speedMeta ? speedMeta.color : beatHighlightAss;
+            const isCrimson = style === "ae-ember-red" || wi >= splitIdx || isEmph;
+            const targetCol = speedMeta
+              ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+              : isCrimson
+              ? "&H3B3BFF&"
+              : "&HFFFFFF&";
             const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
             const wStartMs = Math.max(0, Math.round((wt.start - effectiveRelStart) * 1000));
-            const wSnapMs = wStartMs + 95;
-            const wEndMs = wSnapMs + Math.max(40, Math.round((wt.end - wt.start) * 500));
-            return `{${italicTag}\\1a&HFF&\\3a&HFF&\\fscx122\\fscy122\\blur3\\t(${wStartMs},${wSnapMs},\\1a&H00&\\3a&H00&\\fscx100\\fscy100\\blur0\\c${hitColor}&)\\t(${wSnapMs},${wEndMs},\\c${restColor}&)}${escapeAssText(wt.text)}`;
+            const wRevealMs = wStartMs + 165;
+            return `{${italicTag}\\1c${targetCol}\\3c${targetCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+          })
+          .join(" ");
+      } else if (animation === "ae-word-blur") {
+        const splitIdx =
+          style === "ae-crimson-halo"
+            ? getServerCrimsonSplitIdx(wordTimings.map((w) => w.text), emphasisLower)
+            : wordTimings.length;
+        formatted = wordTimings
+          .map((wt, wi) => {
+            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+            const isEmph = Boolean(
+              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+            );
+            const speedMeta = isSpeedStyle
+              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
+              : null;
+            const isCrimson = style === "ae-ember-red" || wi >= splitIdx || isEmph;
+            const targetCol = speedMeta
+              ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
+              : isCrimson
+              ? "&H3B3BFF&"
+              : "&HFFFFFF&";
+            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
+            const wStartMs = Math.max(0, Math.round((wt.start - effectiveRelStart) * 1000));
+            const wRevealMs = wStartMs + 150;
+            return `{${italicTag}\\1c${targetCol}\\3c${targetCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
       } else {
@@ -2341,11 +3176,23 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
               return `{${italicTag}\\c${speedMeta.color}&}${escapeAssText(wt.text)}`;
             })
             .join(" ");
+        } else if (style === "ae-crimson-halo") {
+          const splitIdx = getServerCrimsonSplitIdx(wordTimings.map((w) => w.text), emphasisLower);
+          formatted = wordTimings
+            .map((wt, wi) => {
+              const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+              const isEmph = Boolean(
+                emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+              );
+              const col = wi >= splitIdx || isEmph ? "&H3B3BFF&" : "&HFFFFFF&";
+              return `{\\1c${col}\\3c${col}}${escapeAssText(wt.text)}`;
+            })
+            .join(" ");
         } else {
           formatted = escapeAssText(rawText);
           if (beat.emphasisWord && beat.emphasisWord.trim().length > 0) {
             const targetWord =
-              style === "hormozi" || style === "reaction-pop" || style === "neon" || Boolean(capAePalette)
+              style === "hormozi" || style === "reaction-pop" || style === "neon"
                 ? beat.emphasisWord.trim().toUpperCase()
                 : beat.emphasisWord.trim();
             const escapedTarget = targetWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2368,40 +3215,27 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           formatted = `{\\an${alignment}\\fad(80,40)\\move(${centerX},${targetY + yOffset},${centerX},${targetY},0,150)}${formatted}`;
         } else if (animation === "fade-in") {
           formatted = `{\\fad(260,120)}${formatted}`;
-        } else if (animation === "ae-grow") {
-          formatted = `{\\fad(220,100)\\fscx84\\fscy84\\t(0,320,0.4,\\fscx100\\fscy100)}${formatted}`;
-        } else if (animation === "ae-glow-fade") {
-          formatted = `{\\fad(300,140)\\fscx90\\fscy90\\blur6\\t(0,360,0.4,\\fscx100\\fscy100\\blur0.4)}${formatted}`;
-        } else if (animation === "ae-bloom-grow") {
-          formatted = `{\\fad(240,110)\\fscx80\\fscy80\\blur8\\t(0,300,0.35,\\fscx103\\fscy103\\blur1)\\t(300,520,\\fscx100\\fscy100\\blur0.4)}${formatted}`;
-        } else if (animation === "ae-tracking") {
-          formatted = `{\\fad(240,120)\\fscx88\\fscy88\\fsp-3\\t(0,380,0.4,\\fscx100\\fscy100\\fsp2.5)}${formatted}`;
-        } else if (animation === "ae-skew-wipe") {
-          formatted = `{\\fax0.34\\fscx132\\fscy92\\fsp4\\blur5\\alpha&HAA&\\t(0,220,0.35,\\fax-0.04\\fscx98\\fscy101\\fsp0\\blur0\\alpha&H00&)\\t(220,340,\\fax0\\fscx100\\fscy100)}${formatted}`;
-        } else if (animation === "ae-glitch") {
-          formatted = `{\\alpha&HFF&\\fscx108\\t(0,35,\\alpha&H15&)\\t(35,65,\\alpha&HCC&)\\t(65,105,\\alpha&H00&)\\t(105,135,\\alpha&H99&)\\t(135,180,\\alpha&H00&\\fscx100)}${formatted}`;
-        } else if (animation === "ae-cinematic-fade") {
-          formatted = `{\\fad(340,150)\\fscx90\\fscy90\\blur10\\fsp-1\\t(0,520,0.45,\\fscx103\\fscy103\\blur0.4\\fsp2)}${formatted}`;
-        } else if (animation === "ae-drip-glow") {
-          formatted = `{\\fad(200,110)\\fscx92\\fscy138\\blur5\\t(0,220,0.4,\\fscx103\\fscy96\\blur1)\\t(220,360,\\fscx100\\fscy100\\blur0.4)}${formatted}`;
+        } else if (animation === "ae-glow-drift") {
+          formatted = `{\\fad(260,120)\\fscx97\\fscy97\\blur5.5\\t(0,320,0.4,\\fscx100\\fscy100\\blur0.2)}${formatted}`;
         }
       }
 
       const splitPosPrefix =
-        customSplitY !== null && animation !== "slide-up" && animation !== "ae-char-wave"
+        customSplitY !== null && animation !== "slide-up"
           ? `{\\pos(${centerX},${targetY})}`
           : "";
       const finalFormatted = formatted;
       const emitPhraseGlow =
         Boolean(capAePalette) ||
         (style !== "clean" &&
-          (animation === "ae-glow-fade" ||
-            animation === "ae-bloom-grow" ||
-            animation === "ae-drip-glow"));
+          (animation === "ae-ember-type" ||
+            animation === "ae-crimson-split" ||
+            animation === "ae-word-blur" ||
+            animation === "ae-glow-drift"));
 
       if (emitPhraseGlow) {
         lines.push(
-          `Dialogue: 0,${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},DefaultGlow,,0,0,0,,{\\blur11}${splitPosPrefix}${finalFormatted}`
+          `Dialogue: 0,${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},DefaultGlow,,0,0,0,,{\\blur11}${splitPosPrefix}${toGlowLayerText(finalFormatted)}`
         );
       }
       lines.push(
@@ -2429,7 +3263,8 @@ function computeFillCropFilter(
   srcH: number,
   outW: number,
   outH: number,
-  focusX: number
+  focusX: number,
+  scaleFlags = "bilinear"
 ) {
   const srcRatio = srcW / srcH;
   const outRatio = outW / outH;
@@ -2437,26 +3272,28 @@ function computeFillCropFilter(
     const scaledW = Math.max(outW, even((srcW * outH) / srcH));
     const maxCropX = Math.max(0, scaledW - outW);
     const cropX = Math.round(maxCropX * clamp(focusX, 0, 1));
-    return `scale=${scaledW}:${outH},crop=${outW}:${outH}:${cropX}:0`;
+    return `scale=${scaledW}:${outH}:flags=${scaleFlags},crop=${outW}:${outH}:${cropX}:0,setsar=1`;
   } else {
     const scaledH = Math.max(outH, even((srcH * outW) / srcW));
     const maxCropY = Math.max(0, scaledH - outH);
     const cropY = Math.round(maxCropY * 0.35);
-    return `scale=${outW}:${scaledH},crop=${outW}:${outH}:0:${cropY}`;
+    return `scale=${outW}:${scaledH}:flags=${scaleFlags},crop=${outW}:${outH}:0:${cropY},setsar=1`;
   }
 }
 
 function computeFitOverlayFilter(srcW: number, srcH: number, outW: number, outH: number) {
-  const bgFilter = computeFillCropFilter(srcW, srcH, outW, outH, 0.5);
+  const bgW = Math.max(64, even(outW / 4));
+  const bgH = Math.max(64, even(outH / 4));
+  const bgFilter = `${computeFillCropFilter(srcW, srcH, bgW, bgH, 0.5, "fast_bilinear")},boxblur=6:2,scale=${outW}:${outH}:flags=fast_bilinear`;
   const srcRatio = srcW / srcH;
   const outRatio = outW / outH;
   let fgScale: string;
   if (srcRatio > outRatio) {
     const fgH = Math.min(outH, even(outW / srcRatio));
-    fgScale = `scale=${outW}:${fgH}`;
+    fgScale = `scale=${outW}:${fgH}:flags=bilinear,setsar=1`;
   } else {
     const fgW = Math.min(outW, even(outH * srcRatio));
-    fgScale = `scale=${fgW}:${outH}`;
+    fgScale = `scale=${fgW}:${outH}:flags=bilinear,setsar=1`;
   }
   return { bgFilter, fgScale };
 }
@@ -2479,7 +3316,7 @@ function computeRegionCropFilter(
   const cy = clamp(Number(region.y ?? 0.5), 0, 1) * srcH;
   const cropX = Math.round(clamp(cx - cropW / 2, 0, Math.max(0, srcW - cropW)));
   const cropY = Math.round(clamp(cy - cropH / 2, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${paneW}:${paneH}:flags=lanczos`;
+  return `crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${paneW}:${paneH}:flags=bilinear,setsar=1`;
 }
 
 function computePulseTimestamps(captions: CaptionBeat[], clipStart: number, clipEnd: number): number[] {
@@ -2575,30 +3412,43 @@ function buildViralFxFilters(opts: {
   const sliderUnsharpLuma = safeSharp > 0 ? Math.max(0.15, (safeSharp / 100) * 1.65) : 0;
   const combinedUnsharp = Math.min(2.2, Math.max(gradeUnsharpLuma, sliderUnsharpLuma + gradeUnsharpLuma * 0.35));
   if (combinedUnsharp > 0) {
-    filters.push(`unsharp=5:5:${combinedUnsharp.toFixed(2)}:5:5:0.0`);
+    filters.push(`unsharp=3:3:${combinedUnsharp.toFixed(2)}:3:3:0.0`);
   }
 
   if ((beatPulse || impactShake) && pulseTimes.length > 0) {
     const safeFps = Math.round(clamp(fps || 30, 24, 30));
-    const zTerms = beatPulse
-      ? pulseTimes
-          .map((pt) => `0.08*max(0\\,1-abs(it-${pt})/0.16)`)
-          .join("+")
-      : "";
-    const zExpr = zTerms ? `min(1.16,1+${zTerms})` : impactShake ? "1.04" : "1";
-
-    const shakeActive = impactShake
-      ? `(${pulseTimes.map((pt) => `between(it,${pt},${(pt + 0.24).toFixed(2)})`).join("+")})`
-      : "0";
     const amp = Math.max(4, Math.round(outW * 0.009));
-    const xExpr = impactShake
-      ? `iw/2-(iw/zoom/2)+${amp}*min(1\\,${shakeActive})*sin(it*62)`
-      : "iw/2-(iw/zoom/2)";
-    const yExpr = impactShake
-      ? `ih/2-(ih/zoom/2)+${amp}*min(1\\,${shakeActive})*cos(it*54)`
-      : "ih/2-(ih/zoom/2)";
 
-    filters.push(`zoompan=z='${zExpr}':d=1:x='${xExpr}':y='${yExpr}':s=${outW}x${outH}:fps=${safeFps}`);
+    if (!beatPulse && impactShake) {
+      const shakeActiveCrop = `(${pulseTimes
+        .map((pt) => `between(t,${pt},${(pt + 0.24).toFixed(2)})`)
+        .join("+")})`;
+      const padW = even(Math.round(outW * 1.04));
+      const padH = even(Math.round(outH * 1.04));
+      filters.push(
+        `scale=${padW}:${padH}:flags=bilinear,crop=w=${outW}:h=${outH}:x='(iw-${outW})/2+${amp}*min(1\\,${shakeActiveCrop})*sin(t*62)':y='(ih-${outH})/2+${amp}*min(1\\,${shakeActiveCrop})*cos(t*54)',setsar=1`
+      );
+    } else {
+      const zTerms = beatPulse
+        ? pulseTimes
+            .map((pt) => `0.08*max(0\\,1-abs(it-${pt})/0.16)`)
+            .join("+")
+        : "";
+      const zExpr = zTerms ? `min(1.16,1+${zTerms})` : "1.04";
+      const shakeActive = impactShake
+        ? `(${pulseTimes.map((pt) => `between(it,${pt},${(pt + 0.24).toFixed(2)})`).join("+")})`
+        : "0";
+      const xExpr = impactShake
+        ? `iw/2-(iw/zoom/2)+${amp}*min(1\\,${shakeActive})*sin(it*62)`
+        : "iw/2-(iw/zoom/2)";
+      const yExpr = impactShake
+        ? `ih/2-(ih/zoom/2)+${amp}*min(1\\,${shakeActive})*cos(it*54)`
+        : "ih/2-(ih/zoom/2)";
+
+      filters.push(
+        `fps=${safeFps},zoompan=z='${zExpr}':d=1:x='${xExpr}':y='${yExpr}':s=${outW}x${outH}:fps=${safeFps},setpts=PTS-STARTPTS`
+      );
+    }
   }
 
   const allFlashBoxes: Array<{ start: number; end: number; tint: string }> = [];
@@ -2661,12 +3511,37 @@ async function analyzeWithGemini(
   project: ProjectInternal,
   settings: {
     videoMode?: "standard" | "streamer";
-    targetDuration: "auto" | "short" | "medium" | "long";
+    targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
+    maxDuration?: number;
     minClips: number;
     maxClips: number;
     aspectRatio: "9:16" | "1:1" | "16:9";
     focusTopic: string;
+    aiModel?: string;
+    autoApplyAiEdits?: boolean;
+    autoSfx?: boolean;
+  },
+  onStage?: (stage: string) => void
+) {
+  const effectiveModel = sanitizeAiModel(settings.aiModel || aiModelContext.getStore() || activeAiModel);
+  return aiModelContext.run(effectiveModel, async () => {
+    return await analyzeWithGeminiInner(project, settings, onStage);
+  });
+}
+
+async function analyzeWithGeminiInner(
+  project: ProjectInternal,
+  settings: {
+    videoMode?: "standard" | "streamer";
+    targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
+    minDuration: number;
+    maxDuration?: number;
+    minClips: number;
+    maxClips: number;
+    aspectRatio: "9:16" | "1:1" | "16:9";
+    focusTopic: string;
+    aiModel?: string;
     autoApplyAiEdits?: boolean;
     autoSfx?: boolean;
   },
@@ -2772,14 +3647,42 @@ async function analyzeWithGemini(
       ]);
       const audioStat = fs.statSync(audioPath);
 
-      if (audioStat.size > 0 && audioStat.size <= 12 * 1024 * 1024) {
+      const preferOpenRouterHere = shouldPreferOpenRouter();
+      if (audioStat.size > 12 * 1024 * 1024 && (preferOpenRouterHere || !ai)) {
+        const leanAudioPath = path.join(projWorkDir, "analysis_audio_lean.mp3");
+        try {
+          await execFileAsync(FFMPEG_BIN, [
+            "-y",
+            "-i",
+            project.filePath,
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-b:a",
+            "16k",
+            leanAudioPath,
+          ]);
+          if (fs.existsSync(leanAudioPath) && fs.statSync(leanAudioPath).size <= 12 * 1024 * 1024) {
+            fullAudioPart = {
+              inlineData: {
+                mimeType: "audio/mp3",
+                data: fs.readFileSync(leanAudioPath).toString("base64"),
+              },
+            };
+          }
+        } catch {
+          // ignore
+        }
+      } else if (audioStat.size > 0 && audioStat.size <= 12 * 1024 * 1024) {
         fullAudioPart = {
           inlineData: {
             mimeType: "audio/mp3",
             data: fs.readFileSync(audioPath).toString("base64"),
           },
         };
-      } else if (audioStat.size > 12 * 1024 * 1024) {
+      } else if (audioStat.size > 12 * 1024 * 1024 && ai && !preferOpenRouterHere) {
         const uploaded = await ai.files.upload({
           file: audioPath,
           config: { mimeType: "audio/mp3" },
@@ -2795,7 +3698,12 @@ async function analyzeWithGemini(
         }
       }
 
-      if (fullAudioPart) {
+      const canUseDirectGeminiTx =
+        Boolean(fullAudioPart && ai) &&
+        getModelRouting().provider !== "openrouter" &&
+        !preferOpenRouterHere &&
+        Date.now() >= geminiQuotaCooldownUntil;
+      if (canUseDirectGeminiTx && fullAudioPart && ai) {
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
             if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
@@ -2813,11 +3721,37 @@ async function analyzeWithGemini(
             verbatimFullTranscript = (asrResp.text ?? "").trim();
             break;
           } catch (asrErr) {
+            if (isQuotaError(asrErr)) {
+              geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
+              break;
+            }
             if (attempt === 1 || !isRetryableGeminiError(asrErr)) {
-              // Proceed with direct audio understanding if dedicated ASR pass fails
+              // Proceed with OpenRouter/fallback ASR pass below
               break;
             }
           }
+        }
+      }
+
+      if (!verbatimFullTranscript && fullAudioPart && "inlineData" in fullAudioPart) {
+        try {
+          const orAsrResp = await generateWithFallback(ai, {
+            requireAudio: true,
+            contents: {
+              parts: [
+                fullAudioPart,
+                {
+                  text: `Listen carefully to the spoken dialogue and transcribe EVERY spoken word verbatim in chronological order with accurate punctuation, capitalization, names, and numbers. Do NOT summarize or invent words. If there is no speech, reply with NO_SPEECH.${settings.focusTopic ? ` Topic context: "${settings.focusTopic}".` : ""}`,
+                },
+              ],
+            },
+          });
+          const cleanedTx = (orAsrResp.text ?? "").trim();
+          if (cleanedTx && cleanedTx !== "NO_SPEECH") {
+            verbatimFullTranscript = cleanedTx;
+          }
+        } catch {
+          // Proceed with full audio in main analysis call
         }
       }
     })();
@@ -2831,9 +3765,25 @@ async function analyzeWithGemini(
       parts.push(fp);
     }
 
-    const effectiveMinDuration =
+    const requestedMinDuration =
       settings.minDuration > 0
-        ? Math.min(settings.minDuration, Math.max(2, Math.floor(project.duration)))
+        ? settings.minDuration
+        : settings.targetDuration === "7-17s"
+        ? 7
+        : 0;
+    const requestedMaxDuration =
+      (settings.maxDuration ?? 0) > 0
+        ? (settings.maxDuration as number)
+        : settings.targetDuration === "7-17s"
+        ? 17
+        : 0;
+    const effectiveMinDuration =
+      requestedMinDuration > 0
+        ? Math.min(requestedMinDuration, Math.max(2, Math.floor(project.duration)))
+        : 0;
+    const effectiveMaxDuration =
+      requestedMaxDuration > 0
+        ? Math.max(effectiveMinDuration || 2, requestedMaxDuration)
         : 0;
     const effectiveMinClips = Math.min(
       Math.max(1, settings.minClips || 1),
@@ -2841,7 +3791,14 @@ async function analyzeWithGemini(
     );
 
     const durationRule =
-      effectiveMinDuration > 0
+      effectiveMinDuration > 0 && effectiveMaxDuration > 0
+        ? `Each clip MUST be between ${effectiveMinDuration} and ${effectiveMaxDuration} seconds long (strictly >= ${effectiveMinDuration}s and <= ${effectiveMaxDuration}s).`
+        : effectiveMaxDuration > 0
+        ? `Each clip MUST be at most ${effectiveMaxDuration} seconds long (ideally ${Math.min(
+            effectiveMaxDuration,
+            Math.max(5, Math.round(effectiveMaxDuration * 0.55))
+          )} to ${effectiveMaxDuration} seconds).`
+        : effectiveMinDuration > 0
         ? settings.targetDuration === "short"
           ? `Each clip must be between ${effectiveMinDuration} and ${Math.max(effectiveMinDuration, 28)} seconds long.`
           : settings.targetDuration === "medium"
@@ -2868,7 +3825,9 @@ async function analyzeWithGemini(
           )} tight clips within [0, ${project.duration.toFixed(1)}] that are at least ${Math.max(
             4,
             effectiveMinDuration || 4
-          )} seconds long.`
+          )} seconds long${
+            effectiveMaxDuration > 0 ? ` and at most ${effectiveMaxDuration} seconds long` : ""
+          }.`
         : "";
 
     const activeVideoMode = settings.videoMode || project.videoMode || "standard";
@@ -2978,15 +3937,22 @@ Instructions:
         },
       });
     } catch (primaryErr) {
-      if (isRetryableGeminiError(primaryErr) && (verbatimFullTranscript || frameParts.length > 0)) {
-        onStage?.("Retrying analysis with fast transcript + visual fallback...");
-        const leanParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [
-          ...frameParts,
-          { text: promptText },
-        ];
+      if (isRetryableGeminiError(primaryErr) && (verbatimFullTranscript || fullAudioPart || frameParts.length > 0)) {
+        onStage?.("Retrying analysis with fast audio/transcript + visual fallback...");
+        const leanParts: Array<
+          | { text: string }
+          | { inlineData: { mimeType: string; data: string } }
+          | { fileData: { mimeType: string; fileUri: string } }
+        > = [];
+        // Keep audio whenever we don't have a verbatim transcript so captions are never hallucinated from silent frames
+        if (!verbatimFullTranscript && fullAudioPart) {
+          leanParts.push(fullAudioPart);
+        }
+        leanParts.push(...frameParts, { text: promptText });
         response = await generateWithFallback(ai, {
           primaryModel: "gemini-3.1-flash-lite",
           fallbackModel: "gemini-4-hydrogen",
+          requireAudio: Boolean(!verbatimFullTranscript && fullAudioPart),
           contents: { parts: leanParts },
           config: {
             responseMimeType: "application/json",
@@ -3021,6 +3987,10 @@ Instructions:
       effectiveMinDuration > 0
         ? Math.min(effectiveMinDuration, project.duration)
         : Math.min(2, project.duration);
+    const maxClipSeconds =
+      effectiveMaxDuration > 0
+        ? Math.max(minClipSeconds, Math.min(effectiveMaxDuration, project.duration))
+        : 0;
     onStage?.("Generating clip thumbnails...");
 
     for (let i = 0; i < rawClips.length; i++) {
@@ -3037,6 +4007,9 @@ Instructions:
       );
       if (endTime - startTime < minClipSeconds) {
         startTime = Math.max(0, endTime - minClipSeconds);
+      }
+      if (maxClipSeconds > 0 && endTime - startTime > maxClipSeconds) {
+        endTime = Math.min(project.duration, startTime + maxClipSeconds);
       }
       const clipId = `clip_${crypto.randomBytes(4).toString("hex")}`;
       const thumbName = `${clipId}.jpg`;
@@ -3157,16 +4130,22 @@ Instructions:
       normalizedClips.length < effectiveMinClips &&
       project.duration >= Math.max(2, minClipSeconds)
     ) {
-      const targetLen = clamp(
-        effectiveMinDuration > 0
+      const defaultLen =
+        effectiveMinDuration > 0 && effectiveMaxDuration > 0
+          ? Math.round((effectiveMinDuration + effectiveMaxDuration) / 2)
+          : effectiveMinDuration > 0
           ? effectiveMinDuration
+          : effectiveMaxDuration > 0
+          ? effectiveMaxDuration
           : settings.targetDuration === "short"
           ? 18
           : settings.targetDuration === "long"
           ? 60
-          : 25,
+          : 25;
+      const targetLen = clamp(
+        defaultLen,
         minClipSeconds,
-        project.duration
+        maxClipSeconds > 0 ? maxClipSeconds : project.duration
       );
       const needed = effectiveMinClips - normalizedClips.length;
       const step = Math.max(
@@ -3286,23 +4265,29 @@ Instructions:
         if (quotaStopped) break;
 
         if (project.hasAudio) {
-          try {
-            const hint = [clip.title, settings.focusTopic].filter(Boolean).join(" · ");
-            const aligned = await generateClipCaptionsWithGemini(
-              project,
-              clip.startTime,
-              clip.endTime,
-              hint
-            );
-            if (aligned.length > 0) {
-              clip.captions = aligned;
-            }
-          } catch (err) {
-            if (isQuotaError(err)) {
-              quotaStopped = true;
+          const hint = [clip.title, settings.focusTopic].filter(Boolean).join(" · ");
+          for (let capAttempt = 0; capAttempt < 2; capAttempt++) {
+            try {
+              if (capAttempt > 0) await new Promise((r) => setTimeout(r, 650));
+              const aligned = await generateClipCaptionsWithGemini(
+                project,
+                clip.startTime,
+                clip.endTime,
+                hint
+              );
+              if (aligned.length > 0) {
+                clip.captions = aligned;
+              }
               break;
+            } catch (err) {
+              if (isQuotaError(err)) {
+                quotaStopped = true;
+                break;
+              }
+              if (capAttempt === 1) {
+                // Keep initial captions if slice alignment fails after retry
+              }
             }
-            // Keep initial captions if slice alignment fails for a clip
           }
         }
 
@@ -3372,7 +4357,7 @@ Instructions:
       transcript,
     };
   } finally {
-    if (uploadedFileName) {
+    if (uploadedFileName && ai) {
       try {
         await ai.files.delete({ name: uploadedFileName });
       } catch {
@@ -3387,6 +4372,8 @@ interface AcousticEnvelope {
   vocalOnsets: number[];
   noiseFloorDb: number;
   threshDb: number;
+  rmsDbs: number[];
+  hasClearPauses: boolean;
 }
 
 function findWavDataChunk(buf: Buffer): { dataOffset: number; dataSize: number; sampleRate: number } | null {
@@ -3465,13 +4452,19 @@ async function analyzeWavSpeechEnvelope(
             rmsDbs[f] = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
           }
 
-          // Adaptive calibration from actual recording noise floor and speech peaks
+          // Adaptive calibration using p15 noise floor and p78 speech body (resistant to loud isolated spikes & constant BGM)
           const activeDbs = rmsDbs.filter((v) => v > -90).sort((a, b) => a - b);
           const noiseFloorDb =
             activeDbs.length > 10 ? activeDbs[Math.floor(activeDbs.length * 0.15)] : -45;
-          const peakDb =
-            activeDbs.length > 10 ? activeDbs[Math.floor(activeDbs.length * 0.92)] : -16;
-          const threshDb = clamp(Math.max(noiseFloorDb + 8.5, peakDb - 24), -48, -18);
+          const bodyDb =
+            activeDbs.length > 10 ? activeDbs[Math.floor(activeDbs.length * 0.78)] : -20;
+          const p88Db =
+            activeDbs.length > 10 ? activeDbs[Math.floor(activeDbs.length * 0.88)] : -16;
+          const dynamicRange = Math.max(0, p88Db - noiseFloorDb);
+          const threshDb =
+            dynamicRange < 8
+              ? clamp(noiseFloorDb + 3.5, -52, -20)
+              : clamp(Math.max(noiseFloorDb + 6.5, bodyDb - 18), -50, -21);
 
           // Hangover smoothing + consonant micro-dip bridging (<= 40ms)
           const rawActive = rmsDbs.map((db) => db >= threshDb);
@@ -3525,8 +4518,16 @@ async function analyzeWavSpeechEnvelope(
             }
           }
 
+          const activeSpeechDur = speechWindows.reduce((acc, w) => acc + (w.end - w.start), 0);
+          const speechCoverage = activeSpeechDur / Math.max(0.2, totalDur);
+          const hasClearPauses =
+            dynamicRange >= 8.5 &&
+            speechCoverage >= 0.06 &&
+            speechCoverage <= 0.91 &&
+            speechWindows.length >= 1;
+
           if (speechWindows.length > 0) {
-            return { speechWindows, vocalOnsets, noiseFloorDb, threshDb };
+            return { speechWindows, vocalOnsets, noiseFloorDb, threshDb, rmsDbs, hasClearPauses };
           }
         }
       }
@@ -3577,11 +4578,14 @@ async function analyzeWavSpeechEnvelope(
       });
     }
     const windows = speechWindows.length > 0 ? speechWindows : [{ start: 0, end: Number(totalDur.toFixed(3)) }];
+    const cov = windows.reduce((a, w) => a + (w.end - w.start), 0) / Math.max(0.2, totalDur);
     return {
       speechWindows: windows,
       vocalOnsets: windows.map((w) => w.start),
       noiseFloorDb: -45,
       threshDb: -34,
+      rmsDbs: [],
+      hasClearPauses: cov >= 0.06 && cov <= 0.91,
     };
   } catch {
     return {
@@ -3589,6 +4593,8 @@ async function analyzeWavSpeechEnvelope(
       vocalOnsets: [0],
       noiseFloorDb: -45,
       threshDb: -34,
+      rmsDbs: [],
+      hasClearPauses: false,
     };
   }
 }
@@ -3658,8 +4664,134 @@ function hasLongSilenceBetween(
   return false;
 }
 
-function normalizeAlignedBeats(
+function detectAndRemoveTimestampOffset(
   rawBeats: Array<{
+    start?: number;
+    end?: number;
+    text?: string;
+    emphasisWord?: string;
+    words?: Array<{ word?: string; start?: number; end?: number }>;
+  }>,
+  offsetCandidate: number,
+  dur: number
+) {
+  const sampleTimes: number[] = [];
+  for (const b of rawBeats) {
+    if (Array.isArray(b.words)) {
+      for (const w of b.words) {
+        if (Number.isFinite(Number(w.start))) sampleTimes.push(Number(w.start));
+        if (Number.isFinite(Number(w.end))) sampleTimes.push(Number(w.end));
+      }
+    }
+    if (Number.isFinite(Number(b.start))) sampleTimes.push(Number(b.start));
+    if (Number.isFinite(Number(b.end))) sampleTimes.push(Number(b.end));
+  }
+  if (sampleTimes.length === 0) return rawBeats;
+
+  const maxTime = Math.max(...sampleTimes);
+  const minTime = Math.min(...sampleTimes);
+  // Check if AI accidentally emitted milliseconds instead of seconds
+  const scaleFactor = maxTime > Math.max(45, dur * 12) ? 0.001 : 1;
+  // Check if AI emitted video-absolute timestamps instead of segment-relative [0..dur]
+  const scaledMin = minTime * scaleFactor;
+  const scaledMax = maxTime * scaleFactor;
+  const subOffset =
+    offsetCandidate > 1.2 &&
+    scaledMin >= offsetCandidate - 0.5 &&
+    scaledMax <= offsetCandidate + dur + 1.0 &&
+    scaledMax > dur + 0.5
+      ? offsetCandidate
+      : 0;
+
+  if (scaleFactor === 1 && subOffset === 0) return rawBeats;
+
+  return rawBeats.map((b) => ({
+    ...b,
+    start: Number.isFinite(Number(b.start)) ? Number(b.start) * scaleFactor - subOffset : b.start,
+    end: Number.isFinite(Number(b.end)) ? Number(b.end) * scaleFactor - subOffset : b.end,
+    words: Array.isArray(b.words)
+      ? b.words.map((w) => ({
+          ...w,
+          start: Number.isFinite(Number(w.start)) ? Number(w.start) * scaleFactor - subOffset : w.start,
+          end: Number.isFinite(Number(w.end)) ? Number(w.end) * scaleFactor - subOffset : w.end,
+        }))
+      : b.words,
+  }));
+}
+
+function optimizeWordsToAcousticEnvelope(
+  words: Array<{
+    word: string;
+    relStart: number;
+    relEnd: number;
+    beatGroup: number;
+    emphasisLower?: string;
+  }>,
+  envelope: AcousticEnvelope | undefined,
+  dur: number
+) {
+  if (!envelope || !envelope.hasClearPauses || envelope.rmsDbs.length < 25 || words.length === 0) {
+    return words;
+  }
+  const { rmsDbs, threshDb, vocalOnsets } = envelope;
+  const frameCount = rmsDbs.length;
+
+  // Normalized per-10ms frame speech activity score [-0.6 .. +1.0]
+  const frameScores = rmsDbs.map((db) => clamp((db - (threshDb - 3)) / 10, -0.6, 1.0));
+
+  const scoreShift = (delta: number): number => {
+    let scoreSum = 0;
+    let totalFrames = 0;
+    let onsetHits = 0;
+    for (const w of words) {
+      const s = clamp(w.relStart + delta, 0, dur);
+      const e = clamp(w.relEnd + delta, 0, dur);
+      if (e - s < 0.03) {
+        scoreSum -= 0.4;
+        totalFrames += 1;
+        continue;
+      }
+      const fStart = clamp(Math.floor(s * 100), 0, frameCount - 1);
+      const fEnd = clamp(Math.ceil(e * 100), fStart + 1, frameCount);
+      for (let f = fStart; f < fEnd; f++) {
+        scoreSum += frameScores[f];
+        totalFrames++;
+      }
+      if (vocalOnsets.some((on) => Math.abs(on - s) <= 0.05)) {
+        onsetHits++;
+      }
+    }
+    if (totalFrames === 0) return -1;
+    return scoreSum / totalFrames + 0.08 * (onsetHits / words.length) - 0.035 * Math.abs(delta);
+  };
+
+  const zeroScore = scoreShift(0);
+  let bestDelta = 0;
+  let bestScore = zeroScore;
+  for (let d = -0.9; d <= 0.901; d += 0.02) {
+    const sc = scoreShift(d);
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestDelta = d;
+    }
+  }
+
+  if (Math.abs(bestDelta) >= 0.06 && bestScore > zeroScore + 0.05) {
+    return words.map((w) => {
+      const ns = clamp(w.relStart + bestDelta, 0, Math.max(0, dur - 0.05));
+      const ne = clamp(w.relEnd + bestDelta, ns + 0.05, dur);
+      return {
+        ...w,
+        relStart: Number(ns.toFixed(3)),
+        relEnd: Number(ne.toFixed(3)),
+      };
+    });
+  }
+  return words;
+}
+
+function normalizeAlignedBeats(
+  rawBeatsInput: Array<{
     start?: number;
     end?: number;
     text?: string;
@@ -3669,16 +4801,20 @@ function normalizeAlignedBeats(
   speechWindows: Array<{ start: number; end: number }>,
   vocalOnsets: number[],
   clipStartTime: number,
-  dur: number
+  dur: number,
+  envelope?: AcousticEnvelope
 ): CaptionBeat[] {
-  const flatWords: Array<{
+  const rawBeats = detectAndRemoveTimestampOffset(rawBeatsInput, clipStartTime, dur);
+  const canSnapSilence = envelope ? envelope.hasClearPauses : speechWindows.length > 1;
+
+  const rawWordsFlat: Array<{
     word: string;
     relStart: number;
     relEnd: number;
     beatGroup: number;
     emphasisLower?: string;
   }> = [];
-  let globalRelCursor = 0;
+  let parseCursor = 0;
 
   for (let bIdx = 0; bIdx < rawBeats.length; bIdx++) {
     const b = rawBeats[bIdx];
@@ -3708,7 +4844,7 @@ function normalizeAlignedBeats(
         wordEntries = rawWords;
       }
     } else {
-      const bRelStart = clamp(Number(b.start) || globalRelCursor, globalRelCursor, Math.max(globalRelCursor, dur - 0.1));
+      const bRelStart = clamp(Number(b.start) || parseCursor, 0, Math.max(0, dur - 0.1));
       const bRelEnd = clamp(Number(b.end) || bRelStart + 1.0, bRelStart + 0.1, dur);
       const span = bRelEnd - bRelStart;
       const weights = rawTextTokens.map((w) => Math.max(2, w.replace(/[^a-z0-9]/gi, "").length) + 1.5);
@@ -3724,48 +4860,78 @@ function normalizeAlignedBeats(
     }
 
     const emphLower = b.emphasisWord ? String(b.emphasisWord).trim().toLowerCase() : undefined;
+    for (const entry of wordEntries) {
+      const s = clamp(entry.start, 0, Math.max(0, dur - 0.05));
+      const e = clamp(entry.end, s + 0.05, dur);
+      rawWordsFlat.push({
+        word: entry.word,
+        relStart: s,
+        relEnd: e,
+        beatGroup: bIdx,
+        emphasisLower: emphLower,
+      });
+      parseCursor = Math.max(parseCursor, e);
+    }
+  }
 
-    for (let wIdx = 0; wIdx < wordEntries.length; wIdx++) {
-      const entry = wordEntries[wIdx];
-      let rawStart = clamp(entry.start, 0, Math.max(0, dur - 0.05));
-      let rawEnd = clamp(entry.end, rawStart + 0.05, dur);
+  if (rawWordsFlat.length === 0) return [];
 
+  // Optimize systematic offset against 10ms speech RMS energy when clear pauses exist
+  const shiftedWords = optimizeWordsToAcousticEnvelope(rawWordsFlat, envelope, dur);
+
+  const flatWords: typeof rawWordsFlat = [];
+  let globalRelCursor = 0;
+
+  for (let i = 0; i < shiftedWords.length; i++) {
+    const entry = shiftedWords[i];
+    let rawStart = clamp(entry.relStart, 0, Math.max(0, dur - 0.05));
+    let rawEnd = clamp(entry.relEnd, rawStart + 0.05, dur);
+
+    if (canSnapSilence) {
       rawStart = clamp(
-        snapTimestampToSpeechWindow(rawStart, "start", speechWindows, vocalOnsets, 0.38),
+        snapTimestampToSpeechWindow(rawStart, "start", speechWindows, vocalOnsets, 0.42),
         0,
         Math.max(0, dur - 0.05)
       );
       rawEnd = clamp(
-        snapTimestampToSpeechWindow(rawEnd, "end", speechWindows, vocalOnsets, 0.24),
+        snapTimestampToSpeechWindow(rawEnd, "end", speechWindows, vocalOnsets, 0.28),
         rawStart + 0.05,
         dur
       );
 
-      if (rawStart < globalRelCursor && flatWords.length > 0) {
-        const overlap = globalRelCursor - rawStart;
-        const prevWord = flatWords[flatWords.length - 1];
-        if (overlap <= 0.36) {
-          const splitPoint = Math.max(prevWord.relStart + 0.05, (prevWord.relEnd + rawStart) / 2);
-          if (splitPoint < prevWord.relEnd) {
-            prevWord.relEnd = Number(splitPoint.toFixed(3));
-            globalRelCursor = splitPoint;
-          }
+      // Trim trailing word end if it stretches across a clear >= 0.28s silence gap
+      if (hasLongSilenceBetween(rawStart, rawEnd, speechWindows, 0.28)) {
+        const hostWin = speechWindows.find((w) => rawStart >= w.start - 0.05 && rawStart <= w.end + 0.05);
+        if (hostWin && hostWin.end >= rawStart + 0.06) {
+          rawEnd = Math.min(rawEnd, hostWin.end);
         }
       }
-
-      const relStart = Number(Math.max(globalRelCursor, rawStart).toFixed(3));
-      const relEnd = Number(Math.min(dur, Math.max(relStart + 0.05, rawEnd)).toFixed(3));
-      if (relEnd - relStart < 0.04) continue;
-
-      flatWords.push({
-        word: entry.word,
-        relStart,
-        relEnd,
-        beatGroup: bIdx,
-        emphasisLower: emphLower,
-      });
-      globalRelCursor = relEnd;
     }
+
+    // Prevent a single overly-long previous word from dragging all subsequent words late
+    if (rawStart < globalRelCursor && flatWords.length > 0) {
+      const prevWord = flatWords[flatWords.length - 1];
+      if (rawStart > prevWord.relStart + 0.05) {
+        const splitPoint = clamp((prevWord.relEnd + rawStart) / 2, prevWord.relStart + 0.05, rawStart + 0.04);
+        if (splitPoint < prevWord.relEnd) {
+          prevWord.relEnd = Number(splitPoint.toFixed(3));
+          globalRelCursor = prevWord.relEnd;
+        }
+      }
+    }
+
+    const relStart = Number(Math.max(globalRelCursor, rawStart).toFixed(3));
+    const relEnd = Number(Math.min(dur, Math.max(relStart + 0.05, rawEnd)).toFixed(3));
+    if (relEnd - relStart < 0.04) continue;
+
+    flatWords.push({
+      word: entry.word,
+      relStart,
+      relEnd,
+      beatGroup: entry.beatGroup,
+      emphasisLower: entry.emphasisLower,
+    });
+    globalRelCursor = relEnd;
   }
 
   if (flatWords.length === 0) return [];
@@ -3778,7 +4944,7 @@ function normalizeAlignedBeats(
     const curr = flatWords[i];
     const acousticPause =
       curr.relStart - prev.relEnd >= 0.26 ||
-      hasLongSilenceBetween(prev.relEnd, curr.relStart, speechWindows, 0.24);
+      (canSnapSilence && hasLongSilenceBetween(prev.relEnd, curr.relStart, speechWindows, 0.24));
     const beatCharLen =
       currentGroup.map((w) => w.word).join(" ").length + 1 + curr.word.length;
 
@@ -3839,9 +5005,11 @@ function getSubtitleLanguageInstruction(language: SubtitleLanguage = "auto"): st
 }
 
 async function alignSingleAudioSegmentWithGemini(opts: {
-  ai: GoogleGenAI;
+  ai: GoogleGenAI | null;
   audioPart: { inlineData: { mimeType: string; data: string } };
   segDur: number;
+  segOffset?: number;
+  clipStartTime?: number;
   speechWindows: Array<{ start: number; end: number }>;
   vocalOnsets: number[];
   contextHint?: string;
@@ -3855,32 +5023,77 @@ async function alignSingleAudioSegmentWithGemini(opts: {
     words?: Array<{ word: string; start: number; end: number }>;
   }>
 > {
-  const { ai, audioPart, segDur, speechWindows, vocalOnsets, contextHint, language = "auto" } = opts;
+  const {
+    ai,
+    audioPart,
+    segDur,
+    segOffset = 0,
+    clipStartTime = 0,
+    speechWindows,
+    vocalOnsets,
+    contextHint,
+    language = "auto",
+  } = opts;
   const langRule = getSubtitleLanguageInstruction(language);
 
+  // Pass 1: Dedicated verbatim speech transcription (no timestamps or JSON overhead)
   let verbatimTranscript = "";
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const routing = getModelRouting();
+  const canUseDirectGeminiTx =
+    Boolean(ai) &&
+    routing.provider !== "openrouter" &&
+    !shouldPreferOpenRouter() &&
+    (routing.provider === "gemini" || Date.now() >= geminiQuotaCooldownUntil);
+  if (canUseDirectGeminiTx && ai) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
+        const txResp = await ai.models.generateContent({
+          model: "gemini-3.5-transcribe",
+          contents: {
+            parts: [
+              audioPart,
+              {
+                text: `Transcribe this spoken audio verbatim with accurate punctuation, numbers, capitalization, and terminology. Never summarize or skip short filler words. If there is no speech at all, return NO_SPEECH. ${langRule}${contextHint ? ` Context / likely topic: "${contextHint}".` : ""}`,
+              },
+            ],
+          },
+        });
+        verbatimTranscript = (txResp.text ?? "").trim();
+        break;
+      } catch (txErr) {
+        if (isQuotaError(txErr)) {
+          geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
+          break;
+        }
+        if (attempt === 1 || !isRetryableGeminiError(txErr)) {
+          break;
+        }
+      }
+    }
+  }
+
+  if (!verbatimTranscript) {
     try {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
-      const txResp = await ai.models.generateContent({
-        model: "gemini-3.5-transcribe",
+      const orTxResp = await generateWithFallback(ai, {
+        requireAudio: true,
         contents: {
           parts: [
             audioPart,
             {
-              text: `Transcribe this spoken audio verbatim with accurate punctuation, numbers, capitalization, and terminology. Never summarize or skip short filler words. ${langRule}${contextHint ? ` Context / likely topic: "${contextHint}".` : ""}`,
+              text: `Listen carefully to this ${segDur.toFixed(2)}s audio clip and write down EVERY spoken word verbatim in exact chronological order. Output plain text ONLY (no timestamps, no commentary). Never invent words, paraphrase, or skip words. If there is NO spoken dialogue (only silence, noise, or instrumental music), reply with exactly: NO_SPEECH. ${langRule}${contextHint ? ` Topic context: "${contextHint}".` : ""}`,
             },
           ],
         },
       });
-      verbatimTranscript = (txResp.text ?? "").trim();
-      break;
-    } catch (txErr) {
-      if (attempt === 1 || !isRetryableGeminiError(txErr)) {
-        // Fallback to direct audio listening below
-        break;
-      }
+      verbatimTranscript = (orTxResp.text ?? "").trim();
+    } catch {
+      // Proceed to direct audio alignment pass below
     }
+  }
+
+  if (verbatimTranscript.toUpperCase() === "NO_SPEECH" || verbatimTranscript === "[NO_SPEECH]") {
+    return [];
   }
 
   const windowsSummary = speechWindows
@@ -3891,7 +5104,7 @@ async function alignSingleAudioSegmentWithGemini(opts: {
     })
     .join(" ");
 
-  const onsetSample = vocalOnsets.slice(0, 60).map((t) => `${t.toFixed(2)}s`).join(", ");
+  const onsetSample = vocalOnsets.slice(0, 90).map((t) => `${t.toFixed(2)}s`).join(", ");
 
   const firstSpeechStart = speechWindows[0]?.start ?? 0;
 
@@ -3900,15 +5113,15 @@ async function alignSingleAudioSegmentWithGemini(opts: {
     {
       text: `Perform word-level speech alignment and kinetic caption segmentation for this ${segDur.toFixed(2)}s speech recording.
 Measured waveform acoustic bursts (relative to 0.00s): ${windowsSummary}.
-${onsetSample ? `Measured sharpest vocal energy onsets (first ${Math.min(60, vocalOnsets.length)}): [${onsetSample}].` : ""}
-${verbatimTranscript ? `Verbatim ASR Transcript (GROUND TRUTH wording — follow every word and punctuation closely): "${verbatimTranscript}"` : ""}
+${onsetSample ? `Measured sharpest vocal energy onsets: [${onsetSample}].` : ""}
+${verbatimTranscript ? `Verbatim ASR Transcript (GROUND TRUTH wording — align EVERY word in exact order): "${verbatimTranscript}"` : ""}
 ${contextHint ? `Context hint: "${contextHint}"` : ""}
 Language & Script Rule: ${langRule}
 
 Strict Accuracy Rules:
-1. Reproduce the spoken words verbatim in chronological order without skipping words, paraphrasing, or hallucinating unspoken text. Preserve high-energy shout punctuation like "!!!" when the speaker screams/exclaims loudly.
+1. ${verbatimTranscript ? "Use the exact spoken words from Verbatim ASR Transcript in chronological order without replacing, summarizing, skipping, or hallucinating extra words." : "Reproduce the spoken words verbatim in chronological order without skipping words, paraphrasing, or hallucinating unspoken text."} Preserve high-energy shout punctuation like "!!!" when the speaker screams/exclaims loudly.
 2. Break speech into natural, scannable 2 to 4 word beats (max ~24 characters per beat). Break cleanly after punctuation and ALWAYS start a new beat after any pause >= 0.22s.
-3. For EVERY word in each beat, output exact { word, start, end } in seconds RELATIVE TO 0.00s (within [${firstSpeechStart.toFixed(2)}, ${segDur.toFixed(2)}]). NEVER invent spoken words during initial silence before ${firstSpeechStart.toFixed(2)}s.
+3. For EVERY word in each beat, output exact { word, start, end } in seconds RELATIVE TO 0.00s (strictly within [${firstSpeechStart.toFixed(2)}, ${segDur.toFixed(2)}]). NEVER invent spoken words during initial silence before ${firstSpeechStart.toFixed(2)}s.
 4. Lock each phrase and word start tightly to its true vocal onset and acoustic burst boundary from Measured waveform acoustic bursts above — NEVER drift progressively early or late or space words uniformly.
 5. Keep words chronological (word[i+1].start >= word[i].end), with beat start = first word start and beat end = last word end.
 6. Pick 1 high-impact emphasisWord from each beat when natural.`,
@@ -3944,6 +5157,7 @@ Strict Accuracy Rules:
   let response;
   try {
     response = await generateWithFallback(ai, {
+      requireAudio: true,
       contents: { parts },
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -3962,7 +5176,6 @@ Strict Accuracy Rules:
       const weights = words.map((w) => Math.max(2, w.replace(/[^a-z0-9]/gi, "").length) + 1.5);
       const totalWeight = Math.max(1, weights.reduce((a, b) => a + b, 0));
 
-      // Flatten speech windows continuously then map word spans back onto active speech times
       const mappedWords: Array<{ word: string; start: number; end: number }> = [];
       let speechPos = 0;
       const mapSpeechOffsetToTime = (offset: number): number => {
@@ -3979,7 +5192,13 @@ Strict Accuracy Rules:
 
       for (let i = 0; i < words.length; i++) {
         const wSpan = (weights[i] / totalWeight) * totalSpeechDur;
-        const tStart = mapSpeechOffsetToTime(speechPos);
+        const tStart = snapTimestampToSpeechWindow(
+          mapSpeechOffsetToTime(speechPos),
+          "start",
+          speechWindows,
+          vocalOnsets,
+          0.08
+        );
         speechPos = Math.min(totalSpeechDur, speechPos + wSpan);
         const tEnd = Math.max(tStart + 0.05, mapSpeechOffsetToTime(speechPos));
         mappedWords.push({ word: words[i], start: tStart, end: tEnd });
@@ -4005,27 +5224,32 @@ Strict Accuracy Rules:
     throw err;
   }
 
-  return JSON.parse((response.text ?? "[]").trim()) as Array<{
+  const rawParsed = JSON.parse((response.text ?? "[]").trim()) as Array<{
     start: number;
     end: number;
     text: string;
     emphasisWord?: string;
     words?: Array<{ word: string; start: number; end: number }>;
   }>;
+
+  // Recover cleanly if AI emitted clip-absolute or video-absolute timestamps instead of segment-relative [0..segDur]
+  const afterClipShift = detectAndRemoveTimestampOffset(rawParsed, clipStartTime + segOffset, segDur);
+  return detectAndRemoveTimestampOffset(afterClipShift, segOffset, segDur) as typeof rawParsed;
 }
 
 function buildSilenceAlignedChunks(
   speechWindows: Array<{ start: number; end: number }>,
   totalDur: number,
-  targetChunkSec = 26
+  targetChunkSec = 12
 ): Array<{ start: number; end: number }> {
-  if (totalDur <= 32) return [{ start: 0, end: totalDur }];
+  const maxChunk = targetChunkSec + 4;
+  if (totalDur <= maxChunk) return [{ start: 0, end: totalDur }];
   const chunks: Array<{ start: number; end: number }> = [];
   let cursor = 0;
 
-  while (cursor < totalDur - 1) {
+  while (cursor < totalDur - 0.8) {
     const remaining = totalDur - cursor;
-    if (remaining <= 32) {
+    if (remaining <= maxChunk) {
       chunks.push({ start: cursor, end: totalDur });
       break;
     }
@@ -4038,8 +5262,8 @@ function buildSilenceAlignedChunks(
       const gapStart = speechWindows[i].end;
       const gapEnd = speechWindows[i + 1].start;
       const gapMid = (gapStart + gapEnd) / 2;
-      if (gapMid >= cursor + 14 && gapMid <= cursor + 32) {
-        const score = Math.abs(gapMid - idealEnd) - Math.min(0.4, (gapEnd - gapStart) * 0.5) * 4;
+      if (gapMid >= cursor + Math.max(5, targetChunkSec * 0.5) && gapMid <= cursor + maxChunk) {
+        const score = Math.abs(gapMid - idealEnd) - Math.min(0.5, (gapEnd - gapStart) * 0.6) * 5;
         if (score < bestDist) {
           bestDist = score;
           bestSplit = gapMid;
@@ -4047,7 +5271,9 @@ function buildSilenceAlignedChunks(
       }
     }
 
-    bestSplit = Number(clamp(bestSplit, cursor + 12, Math.min(totalDur - 4, cursor + 32)).toFixed(3));
+    bestSplit = Number(
+      clamp(bestSplit, cursor + Math.max(5, targetChunkSec * 0.45), Math.min(totalDur - 2.5, cursor + maxChunk)).toFixed(3)
+    );
     chunks.push({ start: cursor, end: bestSplit });
     cursor = bestSplit;
   }
@@ -4066,9 +5292,9 @@ async function generateClipCaptionsWithGemini(
   const projWorkDir = path.join(WORK_DIR, project.id);
   fs.mkdirSync(projWorkDir, { recursive: true });
   const dur = Math.max(1, endTime - startTime);
-  const useWav = dur <= 300;
+  const useWav = dur <= 240;
   const uid = `${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-  const clipAudioPath = path.join(projWorkDir, `slice_${uid}.${useWav ? "wav" : "flac"}`);
+  const clipAudioPath = path.join(projWorkDir, `slice_${uid}.${useWav ? "wav" : "mp3"}`);
   const cleanAudioPath = path.join(projWorkDir, `slice_clean_${uid}.wav`);
 
   try {
@@ -4115,42 +5341,25 @@ async function generateClipCaptionsWithGemini(
         : [];
     }
 
-    // 1. Extract sample-accurate 16kHz mono PCM WAV locked to exact clip startTime (zero keyframe offset)
-    const audioExtractArgs: string[] =
-      startTime <= 480
-        ? [
-            "-y",
-            "-i",
-            project.filePath,
-            "-ss",
-            startTime.toFixed(3),
-            "-t",
-            dur.toFixed(3),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            ...(useWav ? ["-c:a", "pcm_s16le"] : ["-c:a", "flac"]),
-            clipAudioPath,
-          ]
-        : [
-            "-y",
-            "-ss",
-            startTime.toFixed(3),
-            "-accurate_seek",
-            "-i",
-            project.filePath,
-            "-t",
-            dur.toFixed(3),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            ...(useWav ? ["-c:a", "pcm_s16le"] : ["-c:a", "flac"]),
-            clipAudioPath,
-          ];
+    // 1. Extract sample-accurate 16kHz mono audio matching renderClipExport's exact two-stage seek & PTS alignment
+    const fastSeek = Math.max(0, startTime - 2);
+    const fineSeek = startTime - fastSeek;
+    const audioExtractArgs: string[] = [
+      "-y",
+      "-ss",
+      fastSeek.toFixed(3),
+      "-i",
+      project.filePath,
+      "-vn",
+      "-af",
+      `atrim=start=${fineSeek.toFixed(3)}:duration=${dur.toFixed(3)},asetpts=PTS-STARTPTS`,
+      "-ac",
+      "1",
+      "-ar",
+      "16000",
+      ...(useWav ? ["-c:a", "pcm_s16le"] : ["-c:a", "libmp3lame", "-b:a", "48k"]),
+      clipAudioPath,
+    ];
     await execFileAsync(FFMPEG_BIN, audioExtractArgs);
 
     if (!fs.existsSync(clipAudioPath) || fs.statSync(clipAudioPath).size === 0) {
@@ -4182,10 +5391,10 @@ async function generateClipCaptionsWithGemini(
       }
     }
 
-    // 4. Segment long clips (>32s) at true silence pauses so word alignment stays laser-accurate end-to-end
+    // 4. Segment into silence-aligned ~12s chunks so word timestamps stay rock-solid end-to-end
     const rawAsrBuf = fs.readFileSync(asrWavPath);
     const wavChunkInfo = useWav ? findWavDataChunk(rawAsrBuf) : null;
-    const chunks = useWav && wavChunkInfo ? buildSilenceAlignedChunks(envelope.speechWindows, dur, 26) : [{ start: 0, end: dur }];
+    const chunks = useWav && wavChunkInfo ? buildSilenceAlignedChunks(envelope.speechWindows, dur, 12) : [{ start: 0, end: dur }];
 
     const allAlignedBeats: Array<{
       start: number;
@@ -4197,58 +5406,71 @@ async function generateClipCaptionsWithGemini(
 
     if (chunks.length > 1 && wavChunkInfo) {
       const bytesPerSec = wavChunkInfo.sampleRate * 2;
-      for (const seg of chunks) {
-        const segDur = Math.max(0.5, seg.end - seg.start);
-        const startByte = Math.floor(seg.start * bytesPerSec) & ~1;
-        const endByte = Math.min(wavChunkInfo.dataSize, Math.ceil(seg.end * bytesPerSec) & ~1);
-        const pcmSlice = rawAsrBuf.subarray(wavChunkInfo.dataOffset + startByte, wavChunkInfo.dataOffset + endByte);
-        const segWav = buildWavFromPcm(pcmSlice, wavChunkInfo.sampleRate);
+      const chunkResults = new Array<typeof allAlignedBeats>(chunks.length);
+      const concurrency = 2;
+      for (let i = 0; i < chunks.length; i += concurrency) {
+        const batch = chunks.slice(i, i + concurrency);
+        await Promise.all(
+          batch.map(async (seg, bOffset) => {
+            const idx = i + bOffset;
+            const segDur = Math.max(0.5, seg.end - seg.start);
+            const startByte = Math.floor(seg.start * bytesPerSec) & ~1;
+            const endByte = Math.min(wavChunkInfo.dataSize, Math.ceil(seg.end * bytesPerSec) & ~1);
+            const pcmSlice = rawAsrBuf.subarray(wavChunkInfo.dataOffset + startByte, wavChunkInfo.dataOffset + endByte);
+            const segWav = buildWavFromPcm(pcmSlice, wavChunkInfo.sampleRate);
 
-        const segWindows = envelope.speechWindows
-          .filter((w) => w.end > seg.start && w.start < seg.end)
-          .map((w) => ({
-            start: Number(Math.max(0, w.start - seg.start).toFixed(3)),
-            end: Number(Math.min(segDur, w.end - seg.start).toFixed(3)),
-          }));
-        const segOnsets = envelope.vocalOnsets
-          .filter((t) => t >= seg.start && t <= seg.end)
-          .map((t) => Number((t - seg.start).toFixed(3)));
+            const segWindows = envelope.speechWindows
+              .filter((w) => w.end > seg.start && w.start < seg.end)
+              .map((w) => ({
+                start: Number(Math.max(0, w.start - seg.start).toFixed(3)),
+                end: Number(Math.min(segDur, w.end - seg.start).toFixed(3)),
+              }));
+            const segOnsets = envelope.vocalOnsets
+              .filter((t) => t >= seg.start && t <= seg.end)
+              .map((t) => Number((t - seg.start).toFixed(3)));
 
-        const segBeats = await alignSingleAudioSegmentWithGemini({
-          ai,
-          audioPart: { inlineData: { mimeType: "audio/wav", data: segWav.toString("base64") } },
-          segDur,
-          speechWindows: segWindows.length > 0 ? segWindows : [{ start: 0, end: segDur }],
-          vocalOnsets: segOnsets,
-          contextHint,
-          language,
-        });
+            const segBeats = await alignSingleAudioSegmentWithGemini({
+              ai,
+              audioPart: { inlineData: { mimeType: "audio/wav", data: segWav.toString("base64") } },
+              segDur,
+              segOffset: seg.start,
+              clipStartTime: startTime,
+              speechWindows: segWindows.length > 0 ? segWindows : [{ start: 0, end: segDur }],
+              vocalOnsets: segOnsets,
+              contextHint,
+              language,
+            });
 
-        for (const sb of segBeats) {
-          allAlignedBeats.push({
-            ...sb,
-            start: Number(sb.start || 0) + seg.start,
-            end: Number(sb.end || 0) + seg.start,
-            words: Array.isArray(sb.words)
-              ? sb.words.map((w) => ({
-                  ...w,
-                  start: Number(w.start || 0) + seg.start,
-                  end: Number(w.end || 0) + seg.start,
-                }))
-              : undefined,
-          });
-        }
+            chunkResults[idx] = segBeats.map((sb) => ({
+              ...sb,
+              start: Number(sb.start || 0) + seg.start,
+              end: Number(sb.end || 0) + seg.start,
+              words: Array.isArray(sb.words)
+                ? sb.words.map((w) => ({
+                    ...w,
+                    start: Number(w.start || 0) + seg.start,
+                    end: Number(w.end || 0) + seg.start,
+                  }))
+                : undefined,
+            }));
+          })
+        );
+      }
+      for (const cr of chunkResults) {
+        if (cr) allAlignedBeats.push(...cr);
       }
     } else {
       const segBeats = await alignSingleAudioSegmentWithGemini({
         ai,
         audioPart: {
           inlineData: {
-            mimeType: useWav ? "audio/wav" : "audio/flac",
+            mimeType: useWav ? "audio/wav" : "audio/mp3",
             data: rawAsrBuf.toString("base64"),
           },
         },
         segDur: dur,
+        segOffset: 0,
+        clipStartTime: startTime,
         speechWindows: envelope.speechWindows,
         vocalOnsets: envelope.vocalOnsets,
         contextHint,
@@ -4262,7 +5484,8 @@ async function generateClipCaptionsWithGemini(
       envelope.speechWindows,
       envelope.vocalOnsets,
       startTime,
-      dur
+      dur,
+      envelope
     );
   } finally {
     for (const p of [clipAudioPath, cleanAudioPath]) {
@@ -4752,14 +5975,52 @@ async function startServer() {
 
   app.use(express.json({ limit: "15mb" }));
 
+  app.use((req, _res, next) => {
+    const reqModel =
+      typeof req.body?.aiModel === "string"
+        ? req.body.aiModel
+        : typeof req.headers["x-ai-model"] === "string"
+        ? req.headers["x-ai-model"]
+        : undefined;
+    if (reqModel) {
+      aiModelContext.run(sanitizeAiModel(reqModel), () => next());
+    } else {
+      next();
+    }
+  });
+
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
+  });
+
+  app.get("/api/ai/models", (_req, res) => {
+    res.json({
+      selectedModel: activeAiModel,
+      hasGeminiKey: Boolean(getGeminiApiKey()),
+      hasOpenRouterKey: Boolean(getOpenRouterApiKey()),
+      defaultOpenRouterModel: process.env.OPENROUTER_MODEL?.trim() || "google/gemini-2.5-flash",
+      models: AI_MODEL_CATALOG,
+    });
+  });
+
+  app.put("/api/ai/model", (req, res) => {
+    const nextModel = sanitizeAiModel(req.body?.model ?? req.body?.aiModel);
+    saveActiveAiModel(nextModel);
+    res.json({
+      ok: true,
+      selectedModel: activeAiModel,
+      hasGeminiKey: Boolean(getGeminiApiKey()),
+      hasOpenRouterKey: Boolean(getOpenRouterApiKey()),
+    });
   });
 
   // Auth routes
   app.get("/api/auth/me", (req, res) => {
     const { user } = resolveRequestAuth(req);
-    res.json({ user: user ? toPublicUser(user) : null });
+    res.json({
+      user: user ? toPublicUser(user) : null,
+      mediaToken: user ? signMediaToken(user.id) : null,
+    });
   });
 
   app.post("/api/auth/register", (req, res) => {
@@ -4823,7 +6084,12 @@ async function startServer() {
 
     const token = signSessionToken(user.id);
     setSessionCookie(req, res, token);
-    res.json({ user: toPublicUser(user), token, data: userData });
+    res.json({
+      user: toPublicUser(user),
+      token,
+      mediaToken: signMediaToken(user.id),
+      data: userData,
+    });
   });
 
   app.post("/api/auth/login", (req, res) => {
@@ -4848,7 +6114,12 @@ async function startServer() {
     const token = signSessionToken(user.id);
     setSessionCookie(req, res, token);
     const data = getOrCreateUserData(user.id);
-    res.json({ user: toPublicUser(user), token, data });
+    res.json({
+      user: toPublicUser(user),
+      token,
+      mediaToken: signMediaToken(user.id),
+      data,
+    });
   });
 
   app.post("/api/auth/logout", (req, res) => {
@@ -5207,13 +6478,14 @@ async function startServer() {
         req.body?.videoMode === "streamer" ? "streamer" : "standard";
 
       const { user: uploadUser } = resolveRequestAuth(req);
+      const inferredMime = inferVideoMimeType(pending.filePath, pending.mimeType);
       const project: ProjectInternal = {
         id,
         userId: uploadUser?.id,
         videoMode,
         originalName: pending.originalName,
         filePath: pending.filePath,
-        mimeType: pending.mimeType,
+        mimeType: inferredMime,
         sizeBytes: stat.size,
         duration: Number(meta.duration.toFixed(2)),
         width: meta.width,
@@ -5229,6 +6501,11 @@ async function startServer() {
 
       projects.set(id, project);
       saveProjects();
+      isBrowserPlayableVideo(pending.filePath)
+        .then((ok) => {
+          if (!ok) return ensurePreviewMp4(id, pending.filePath);
+        })
+        .catch(() => undefined);
       res.json({ project: toPublicProject(project) });
     } catch (err) {
       try {
@@ -5259,6 +6536,7 @@ async function startServer() {
       const videoMode: "standard" | "streamer" =
         req.body?.videoMode === "streamer" ? "streamer" : "standard";
       const { user: uploadUser } = resolveRequestAuth(req);
+      const inferredMime = inferVideoMimeType(req.file.path, req.file.mimetype);
 
       const project: ProjectInternal = {
         id,
@@ -5266,7 +6544,7 @@ async function startServer() {
         videoMode,
         originalName: req.file.originalname || "uploaded-video.mp4",
         filePath: req.file.path,
-        mimeType: req.file.mimetype || "video/mp4",
+        mimeType: inferredMime,
         sizeBytes: stat.size,
         duration: Number(meta.duration.toFixed(2)),
         width: meta.width,
@@ -5282,6 +6560,11 @@ async function startServer() {
 
       projects.set(id, project);
       saveProjects();
+      isBrowserPlayableVideo(req.file.path)
+        .then((ok) => {
+          if (!ok) return ensurePreviewMp4(id, req.file!.path);
+        })
+        .catch(() => undefined);
       res.json({ project: toPublicProject(project) });
     } catch (err) {
       console.error("Upload error:", err);
@@ -5572,14 +6855,27 @@ async function startServer() {
       return;
     }
     try {
+      if (req.query.raw !== "1" && !(await isBrowserPlayableVideo(project.filePath))) {
+        const previewPath = await ensurePreviewMp4(project.id, project.filePath);
+        streamFileWithRange(req, res, previewPath, "video/mp4", {
+          cacheControl: "private, max-age=300",
+        });
+        return;
+      }
       await ensureFastStartMp4(project.filePath);
-    } catch {
-      // serve original if faststart check fails
+      const contentType = inferVideoMimeType(project.filePath, project.mimeType);
+      streamFileWithRange(req, res, project.filePath, contentType, {
+        cacheControl: "private, max-age=300",
+      });
+    } catch (err) {
+      console.error("Source stream fallback error:", err);
+      const contentType = inferVideoMimeType(project.filePath, project.mimeType);
+      if (!res.headersSent) {
+        streamFileWithRange(req, res, project.filePath, contentType, {
+          cacheControl: "private, max-age=300",
+        });
+      }
     }
-    const contentType = project.mimeType || "video/mp4";
-    streamFileWithRange(req, res, project.filePath, contentType, {
-      cacheControl: "private, max-age=300",
-    });
   };
   app.head("/api/videos/:id/source", handleVideoSource);
   app.get("/api/videos/:id/source", handleVideoSource);
@@ -5594,7 +6890,8 @@ async function startServer() {
       const forceTranscode = req.query.forceTranscode === "1";
       if (!forceTranscode && (await isBrowserPlayableVideo(project.filePath))) {
         await ensureFastStartMp4(project.filePath);
-        streamFileWithRange(req, res, project.filePath, project.mimeType || "video/mp4", {
+        const contentType = inferVideoMimeType(project.filePath, project.mimeType);
+        streamFileWithRange(req, res, project.filePath, contentType, {
           cacheControl: "private, max-age=300",
         });
         return;
@@ -5662,16 +6959,24 @@ async function startServer() {
         : project.videoMode || "standard";
     project.videoMode = videoMode;
 
-    const targetDuration = (req.body?.targetDuration || "auto") as
-      | "auto"
-      | "short"
-      | "medium"
-      | "long";
-    const minDuration = clamp(Number(req.body?.minDuration) || 0, 0, 60);
+    const targetDuration = (
+      req.body?.targetDuration === "7-17s" ||
+      req.body?.targetDuration === "short" ||
+      req.body?.targetDuration === "medium" ||
+      req.body?.targetDuration === "long"
+        ? req.body.targetDuration
+        : "auto"
+    ) as "auto" | "7-17s" | "short" | "medium" | "long";
+    const minDuration = clamp(Number(req.body?.minDuration) || 0, 0, 120);
+    const rawMaxDuration = clamp(Number(req.body?.maxDuration) || 0, 0, 180);
+    const maxDuration =
+      rawMaxDuration > 0 && rawMaxDuration < minDuration ? minDuration : rawMaxDuration;
     const maxClips = clamp(Number(req.body?.maxClips) || 5, 1, 10);
     const minClips = clamp(Number(req.body?.minClips) || 1, 1, maxClips);
     const aspectRatio = (req.body?.aspectRatio || "9:16") as "9:16" | "1:1" | "16:9";
     const focusTopic = String(req.body?.focusTopic || "").trim();
+    const aiModel =
+      typeof req.body?.aiModel === "string" ? sanitizeAiModel(req.body.aiModel) : activeAiModel;
     const autoApplyAiEdits = req.body?.autoApplyAiEdits !== false;
     const autoSfx = req.body?.autoSfx !== false;
 
@@ -5679,10 +6984,12 @@ async function startServer() {
       videoMode,
       targetDuration,
       minDuration,
+      maxDuration,
       minClips,
       maxClips,
       aspectRatio,
       focusTopic,
+      aiModel,
       autoApplyAiEdits,
       autoSfx,
     };
@@ -6300,7 +7607,7 @@ Task:
 ${
   mode === "custom" && instruction
     ? `Apply the creator's exact instruction: "${instruction}". If the user asks for a reaction split, streamer/gaming edit, Speed/GTA style, busted ending, or dramatic punchy edit, configure cropMode='split', captionStyle='speed-viral', captionPosition='middle', captionAnimation='blur-slam', colorGrade='speed-crisp', sharpness=65, beatPulse=true, impactShake=true, impactFlash=true, and endingEffect ('busted' or 'wasted' if appropriate).`
-    : "Auto-polish this clip for maximum short-form retention: choose the best captionStyle ('hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson'), captionMode ('phrase' | 'single-word'), captionAnimation ('word-pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow'), keep onScreenTextAnimation as 'none' (static) unless explicitly requested otherwise, optional colorGrade ('none' | 'speed-crisp' | 'viral-hdr' | 'cinematic' | 'high-contrast'), pick 1 punchy emphasisWord for each caption beat from the words in that beat, and optionally create a crisp 3-6 word opening hook banner."
+    : "Auto-polish this clip for maximum short-form retention: choose the best captionStyle ('hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-crimson-halo' | 'ae-white-halo' | 'ae-ember-red'), captionMode ('phrase' | 'single-word'), captionAnimation ('word-pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-ember-type' | 'ae-crimson-split' | 'ae-word-blur' | 'ae-glow-drift' | 'fade-in'), keep onScreenTextAnimation as 'none' (static) unless explicitly requested otherwise, optional colorGrade ('none' | 'speed-crisp' | 'viral-hdr' | 'cinematic' | 'high-contrast'), pick 1 punchy emphasisWord for each caption beat from the words in that beat, and optionally create a crisp 3-6 word opening hook banner."
 }
 
 Rules:
@@ -6308,15 +7615,15 @@ Rules:
 - Only use exact allowed enum values:
   - aspectRatio: '9:16' | '1:1' | '16:9'
   - cropMode: 'fill' | 'fit' | 'split'
-  - captionStyle: 'hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson' | 'none'
+  - captionStyle: 'hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-crimson-halo' | 'ae-white-halo' | 'ae-ember-red' | 'none'
   - captionMode: 'phrase' | 'single-word'
-  - captionAnimation: 'word-pop' | 'pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'glow' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow' | 'none'
+  - captionAnimation: 'word-pop' | 'pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'glow' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-ember-type' | 'ae-crimson-split' | 'ae-word-blur' | 'ae-glow-drift' | 'fade-in' | 'none'
   - captionPosition: 'bottom' | 'middle' | 'top'
   - captionSize: 'sm' | 'md' | 'lg'
   - colorGrade: 'none' | 'speed-crisp' | 'viral-hdr' | 'crisp-punch' | 'cinematic' | 'warm-glow' | 'cool-neon' | 'high-contrast'
   - endingEffect: 'none' | 'busted' | 'wasted' | 'tbc'
-  - onScreenTextStyle: 'white-box' | 'banner' | 'bold-white' | 'lime-box' | 'minimal' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson'
-  - onScreenTextAnimation: 'pop' | 'slide-up' | 'zoom-slam' | 'glow' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow' | 'none'
+  - onScreenTextStyle: 'white-box' | 'banner' | 'bold-white' | 'lime-box' | 'minimal' | 'ae-crimson-halo' | 'ae-white-halo' | 'ae-ember-red'
+  - onScreenTextAnimation: 'pop' | 'slide-up' | 'zoom-slam' | 'glow' | 'typewriter' | 'ae-ember-type' | 'ae-crimson-split' | 'ae-word-blur' | 'ae-glow-drift' | 'fade-in' | 'none'
   - onScreenTextPosition: 'top' | 'upper-middle' | 'lower-middle'
 - Return emphasisWords array aligned to beat index (0-based) for any beat where you highlight a power word.
 - Return a concise 1-sentence summary describing the edits applied.`;
@@ -6381,12 +7688,9 @@ Rules:
         "clean",
         "neon",
         "serif",
-        "ae-glow",
-        "ae-amber",
-        "ae-cyan",
-        "ae-violet",
-        "ae-emerald",
-        "ae-crimson",
+        "ae-crimson-halo",
+        "ae-white-halo",
+        "ae-ember-red",
         "none",
       ] as const;
       const validModes = ["phrase", "single-word"] as const;
@@ -6404,19 +7708,11 @@ Rules:
         "flip-in",
         "slide-up",
         "typewriter",
-        "ae-glow-fade",
-        "ae-grow",
-        "ae-bloom-grow",
+        "ae-ember-type",
+        "ae-crimson-split",
+        "ae-word-blur",
+        "ae-glow-drift",
         "fade-in",
-        "ae-tracking",
-        "ae-char-wave",
-        "ae-skew-wipe",
-        "ae-glitch",
-        "ae-swirl-in",
-        "ae-wipe-reveal",
-        "ae-word-snap",
-        "ae-cinematic-fade",
-        "ae-drip-glow",
         "none",
       ] as const;
       const validPos = ["bottom", "middle", "top"] as const;
@@ -6431,12 +7727,9 @@ Rules:
         "bold-white",
         "lime-box",
         "minimal",
-        "ae-glow",
-        "ae-amber",
-        "ae-cyan",
-        "ae-violet",
-        "ae-emerald",
-        "ae-crimson",
+        "ae-crimson-halo",
+        "ae-white-halo",
+        "ae-ember-red",
       ] as const;
       const validOsAnims = [
         "pop",
@@ -6444,19 +7737,11 @@ Rules:
         "zoom-slam",
         "glow",
         "typewriter",
-        "ae-glow-fade",
-        "ae-grow",
-        "ae-bloom-grow",
+        "ae-ember-type",
+        "ae-crimson-split",
+        "ae-word-blur",
+        "ae-glow-drift",
         "fade-in",
-        "ae-tracking",
-        "ae-char-wave",
-        "ae-skew-wipe",
-        "ae-glitch",
-        "ae-swirl-in",
-        "ae-wipe-reveal",
-        "ae-word-snap",
-        "ae-cinematic-fade",
-        "ae-drip-glow",
         "none",
       ] as const;
       const validOsPos = ["top", "upper-middle", "lower-middle"] as const;
@@ -6652,6 +7937,9 @@ Rules:
         | "clean"
         | "neon"
         | "serif"
+        | "ae-crimson-halo"
+        | "ae-white-halo"
+        | "ae-ember-red"
         | "ae-glow"
         | "ae-amber"
         | "ae-cyan"
@@ -6673,6 +7961,10 @@ Rules:
         | "flip-in"
         | "slide-up"
         | "typewriter"
+        | "ae-ember-type"
+        | "ae-crimson-split"
+        | "ae-word-blur"
+        | "ae-glow-drift"
         | "ae-glow-fade"
         | "ae-grow"
         | "ae-bloom-grow"
@@ -6698,6 +7990,9 @@ Rules:
         | "bold-white"
         | "lime-box"
         | "minimal"
+        | "ae-crimson-halo"
+        | "ae-white-halo"
+        | "ae-ember-red"
         | "ae-glow"
         | "ae-amber"
         | "ae-cyan"
@@ -6710,6 +8005,10 @@ Rules:
         | "zoom-slam"
         | "glow"
         | "typewriter"
+        | "ae-ember-type"
+        | "ae-crimson-split"
+        | "ae-word-blur"
+        | "ae-glow-drift"
         | "ae-glow-fade"
         | "ae-grow"
         | "ae-bloom-grow"
@@ -6835,10 +8134,10 @@ Rules:
 
       if (safeWatermark?.enabled && safeWatermark.type === "image" && safeWatermark.imageDataUrl) {
         const m = safeWatermark.imageDataUrl.match(
-          /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=]+)$/i
+          /^data:image\/(png|jpeg|jpg|webp)(?:;[^;,]+)*;base64,([A-Za-z0-9+/=\s]+)$/i
         );
         if (m) {
-          const imgBuf = Buffer.from(m[2], "base64");
+          const imgBuf = Buffer.from(m[2].replace(/\s+/g, ""), "base64");
           if (imgBuf.length > 0 && imgBuf.length <= 3 * 1024 * 1024) {
             const ext = m[1].toLowerCase() === "jpeg" ? "jpg" : m[1].toLowerCase();
             wmPath = path.join(EXPORT_DIR, `wm_${exportId}.${ext}`);
@@ -6849,6 +8148,9 @@ Rules:
 
       const escapedAss = assPath
         ? assPath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'")
+        : null;
+      const escapedFontsDir = RESOLVED_FONTS_DIR
+        ? RESOLVED_FONTS_DIR.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'")
         : null;
 
       // Two-stage sample-accurate seek + PTS reset ensures audio, video, and ASS subtitles align to 0.000s
@@ -6871,8 +8173,6 @@ Rules:
 
       if (hasSecondaryInput && secondaryProj) {
         args.push("-stream_loop", "-1", "-t", (clipDur + 1).toFixed(3), "-i", secondaryProj.filePath);
-      } else {
-        args.push("-ss", fineSeek.toFixed(3), "-t", clipDur.toFixed(3));
       }
 
       const baseInputCount = hasSecondaryInput && secondaryProj ? 2 : 1;
@@ -6918,7 +8218,9 @@ Rules:
         pulseTimes,
       });
       const fxChain = fxFilters.length > 0 ? `,${fxFilters.join(",")}` : "";
-      const subSuffix = escapedAss ? `,ass='${escapedAss}'` : "";
+      const subSuffix = escapedAss
+        ? `,ass='${escapedAss}'${escapedFontsDir ? `:fontsdir='${escapedFontsDir}'` : ""}`
+        : "";
 
       const applyWatermarkAndSubs = (baseChainWithOutLabel: string, baseLabel: string): string => {
         if (!wmPath || wmInputIdx < 0 || !safeWatermark) {
@@ -6941,8 +8243,15 @@ Rules:
           safeWatermark.opacity < 0.99
             ? `,format=rgba,colorchannelmixer=aa=${safeWatermark.opacity.toFixed(2)}`
             : ",format=rgba";
-        return `${baseChainWithOutLabel};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${baseLabel}][wm]overlay=${overlayCoords}${subSuffix}[vout]`;
+        return `${baseChainWithOutLabel};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${baseLabel}][wm]overlay=${overlayCoords},format=yuv420p${subSuffix}[vout]`;
       };
+
+      const targetExportFps = Math.round(clamp(project.fps || 30, 24, 30));
+      const needsEarlyFpsCap = (project.fps || 30) > 32;
+      const trim0 = needsEarlyFpsCap
+        ? `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},fps=${targetExportFps},setpts=PTS-STARTPTS`
+        : `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS`;
+      const atrim0 = `atrim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},asetpts=PTS-STARTPTS`;
 
       let videoFilterGraph = "";
       let useSimpleVf = false;
@@ -6964,6 +8273,7 @@ Rules:
             : "";
 
         if (hasSecondaryInput && secondaryProj) {
+          const splitFps = targetExportFps;
           const botCropFilter = computeRegionCropFilter(
             secondaryProj.width,
             secondaryProj.height,
@@ -6971,14 +8281,13 @@ Rules:
             botH,
             splitBottomCrop
           );
-          const trim0 = `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS`;
           if (wmPath) {
             videoFilterGraph = applyWatermarkAndSubs(
-              `[0:v]${trim0},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
+              `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
               "vbase"
             );
           } else {
-            videoFilterGraph = `[0:v]${trim0},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+            videoFilterGraph = `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
           }
         } else {
           const botCropFilter = computeRegionCropFilter(
@@ -6990,11 +8299,11 @@ Rules:
           );
           if (wmPath) {
             videoFilterGraph = applyWatermarkAndSubs(
-              `[0:v]setpts=PTS-STARTPTS,split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
+              `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
               "vbase"
             );
           } else {
-            videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+            videoFilterGraph = `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
           }
         }
       } else if (cropMode === "fit") {
@@ -7006,11 +8315,11 @@ Rules:
         );
         if (wmPath) {
           videoFilterGraph = applyWatermarkAndSubs(
-            `[0:v]setpts=PTS-STARTPTS,split=2[bg_src][fg_src];[bg_src]${bgFilter},boxblur=25:5[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2${fxChain}[vbase]`,
+            `[0:v]${trim0},split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p${fxChain}[vbase]`,
             "vbase"
           );
         } else {
-          videoFilterGraph = `[0:v]setpts=PTS-STARTPTS,split=2[bg_src][fg_src];[bg_src]${bgFilter},boxblur=25:5[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2${fxChain}${subSuffix}[vout]`;
+          videoFilterGraph = `[0:v]${trim0},split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p${fxChain}${subSuffix}[vout]`;
         }
       } else {
         const cropFilter = computeFillCropFilter(
@@ -7022,11 +8331,11 @@ Rules:
         );
         if (wmPath) {
           videoFilterGraph = applyWatermarkAndSubs(
-            `[0:v]setpts=PTS-STARTPTS,${cropFilter}${fxChain}[vbase]`,
+            `[0:v]${trim0},${cropFilter}${fxChain}[vbase]`,
             "vbase"
           );
         } else {
-          simpleVfStr = `setpts=PTS-STARTPTS,${cropFilter}${fxChain}${subSuffix}`;
+          simpleVfStr = `${trim0},${cropFilter}${fxChain}${subSuffix}`;
           if (activeSfxCues.length > 0) {
             videoFilterGraph = `[0:v]${simpleVfStr}[vout]`;
           } else {
@@ -7038,11 +8347,8 @@ Rules:
       if (activeSfxCues.length > 0) {
         const filterParts: string[] = [videoFilterGraph];
         if (project.hasAudio) {
-          const audioTrim = hasSecondaryInput
-            ? `atrim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},`
-            : "";
           filterParts.push(
-            `[0:a]${audioTrim}asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[basea]`
+            `[0:a]${atrim0},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[basea]`
           );
         } else {
           filterParts.push(
@@ -7077,34 +8383,39 @@ Rules:
       } else if (useSimpleVf) {
         args.push("-vf", simpleVfStr);
         if (project.hasAudio) {
-          args.push("-af", "asetpts=PTS-STARTPTS");
+          args.push("-af", atrim0);
         }
+        args.push("-t", clipDur.toFixed(3));
       } else {
-        args.push("-filter_complex", videoFilterGraph, "-map", "[vout]", "-map", "0:a?");
-        if (hasSecondaryInput || wmPath) {
-          args.push("-t", clipDur.toFixed(3));
-        }
         if (project.hasAudio) {
-          if (hasSecondaryInput) {
-            args.push(
-              "-af",
-              `atrim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},asetpts=PTS-STARTPTS`
-            );
-          } else {
-            args.push("-af", "asetpts=PTS-STARTPTS");
-          }
+          args.push(
+            "-filter_complex",
+            `${videoFilterGraph};[0:a]${atrim0}[aout]`,
+            "-map",
+            "[vout]",
+            "-map",
+            "[aout]",
+            "-t",
+            clipDur.toFixed(3)
+          );
+        } else {
+          args.push("-filter_complex", videoFilterGraph, "-map", "[vout]", "-t", clipDur.toFixed(3));
         }
       }
 
       args.push(
         "-threads",
         "0",
+        "-filter_threads",
+        "0",
+        "-filter_complex_threads",
+        "0",
         "-c:v",
         "libx264",
         "-preset",
-        "superfast",
+        "ultrafast",
         "-crf",
-        "21",
+        "20",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
@@ -7122,7 +8433,7 @@ Rules:
           : "Rendering MP4 with framing, FX & captions..."
       );
 
-      await execFileAsync(FFMPEG_BIN, args);
+      await runFfmpeg(args);
 
       const stat = fs.statSync(outPath);
       const record: ExportRecord = {

@@ -3,9 +3,19 @@ export const API_BASE_URL = rawBase.replace(/\/+$/, '');
 
 // Session Bearer token kept strictly in JS memory (never stored in localStorage/sessionStorage)
 let inMemoryAuthToken: string | null = null;
+let inMemoryMediaToken: string | null = null;
+let inMemoryAiModel: string | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryAuthToken = token && token.trim() ? token.trim() : null;
+}
+
+export function setMediaToken(token: string | null): void {
+  inMemoryMediaToken = token && token.trim() ? token.trim() : null;
+}
+
+export function setSelectedAiModelHeader(model: string | null): void {
+  inMemoryAiModel = model && model.trim() ? model.trim() : null;
 }
 
 export function getAuthHeaders(): Record<string, string> {
@@ -15,6 +25,9 @@ export function getAuthHeaders(): Record<string, string> {
   if (inMemoryAuthToken) {
     headers.Authorization = `Bearer ${inMemoryAuthToken}`;
   }
+  if (inMemoryAiModel && inMemoryAiModel !== 'auto') {
+    headers['X-AI-Model'] = inMemoryAiModel;
+  }
   return headers;
 }
 
@@ -23,6 +36,13 @@ export function apiUrl(path: string): string {
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return API_BASE_URL ? `${API_BASE_URL}${normalized}` : normalized;
+}
+
+export function mediaUrl(path: string): string {
+  const base = apiUrl(path);
+  if (!base || !inMemoryMediaToken) return base;
+  if (/[?&]mt=/.test(base)) return base;
+  return `${base}${base.includes('?') ? '&' : '?'}mt=${encodeURIComponent(inMemoryMediaToken)}`;
 }
 
 export function apiFetch(path: string, init: RequestInit = {}): Promise<Response> {

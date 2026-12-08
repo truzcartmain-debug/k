@@ -27,6 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AiModelOption,
   AiRewriteOption,
   AiRewriteTone,
   AspectRatio,
@@ -131,6 +132,9 @@ interface StudioWorkspaceProps {
   seekRequest: { time: number; seq: number } | null;
   onSeekTo: (time: number) => void;
   reanalyzing: boolean;
+  aiModels?: AiModelOption[];
+  aiModel?: string;
+  onAiModelChange?: (modelId: string) => void;
 }
 
 function resizeWatermarkImageToPng(file: File): Promise<string> {
@@ -204,6 +208,9 @@ export function StudioWorkspace({
   seekRequest,
   onSeekTo,
   reanalyzing,
+  aiModels = [],
+  aiModel = 'auto',
+  onAiModelChange,
 }: StudioWorkspaceProps) {
   const videoMode: VideoMode = project.videoMode === 'streamer' ? 'streamer' : 'standard';
   const [sortBy, setSortBy] = useState<'score' | 'time'>('score');
@@ -583,12 +590,9 @@ export function StudioWorkspace({
   ];
 
   const captionStyleChoices: Array<{ id: CaptionStyle; label: string }> = [
-    { id: 'ae-glow', label: 'AE White Glow' },
-    { id: 'ae-amber', label: 'AE Amber Glow' },
-    { id: 'ae-cyan', label: 'AE Ice Cyan' },
-    { id: 'ae-violet', label: 'AE Neon Violet' },
-    { id: 'ae-emerald', label: 'AE Matrix Green' },
-    { id: 'ae-crimson', label: 'AE Crimson Glow' },
+    { id: 'ae-crimson-halo', label: 'AE Crimson Halo' },
+    { id: 'ae-white-halo', label: 'AE Soft White' },
+    { id: 'ae-ember-red', label: 'AE Crimson Neon' },
     { id: 'speed-viral', label: 'Speed Multi-Color' },
     { id: 'hormozi', label: 'Hormozi Bold' },
     { id: 'reaction-pop', label: 'Reaction Pop' },
@@ -636,18 +640,10 @@ export function StudioWorkspace({
   };
 
   const captionAnimationChoices: Array<{ id: CaptionAnimation; label: string }> = [
-    { id: 'ae-char-wave', label: 'AE Char Wave' },
-    { id: 'ae-skew-wipe', label: 'AE Skew Wipe' },
-    { id: 'ae-glitch', label: 'AE Glitch' },
-    { id: 'ae-swirl-in', label: 'AE Swirl In' },
-    { id: 'ae-wipe-reveal', label: 'AE Wipe Glow' },
-    { id: 'ae-word-snap', label: 'AE Word Snap' },
-    { id: 'ae-cinematic-fade', label: 'AE Cinema Blur' },
-    { id: 'ae-drip-glow', label: 'AE Neon Melt' },
-    { id: 'ae-glow-fade', label: 'AE Glow Fade' },
-    { id: 'ae-grow', label: 'AE Smooth Grow' },
-    { id: 'ae-bloom-grow', label: 'AE Bloom Grow' },
-    { id: 'ae-tracking', label: 'AE Tracking' },
+    { id: 'ae-ember-type', label: 'AE Crimson-White' },
+    { id: 'ae-crimson-split', label: 'AE Split Crimson' },
+    { id: 'ae-word-blur', label: 'AE Word Blur' },
+    { id: 'ae-glow-drift', label: 'AE Soft Halo' },
     { id: 'fade-in', label: 'Fade In' },
     { id: 'pop', label: 'Pop' },
     { id: 'glow', label: 'Glow' },
@@ -667,18 +663,10 @@ export function StudioWorkspace({
 
   const onScreenAnimationChoices: Array<{ id: OnScreenTextAnimation; label: string }> = [
     { id: 'none', label: 'Static (Off)' },
-    { id: 'ae-char-wave', label: 'AE Char Wave' },
-    { id: 'ae-skew-wipe', label: 'AE Skew Wipe' },
-    { id: 'ae-glitch', label: 'AE Glitch' },
-    { id: 'ae-swirl-in', label: 'AE Swirl In' },
-    { id: 'ae-wipe-reveal', label: 'AE Wipe Glow' },
-    { id: 'ae-word-snap', label: 'AE Word Snap' },
-    { id: 'ae-cinematic-fade', label: 'AE Cinema Blur' },
-    { id: 'ae-drip-glow', label: 'AE Neon Melt' },
-    { id: 'ae-glow-fade', label: 'AE Glow Fade' },
-    { id: 'ae-grow', label: 'AE Smooth Grow' },
-    { id: 'ae-bloom-grow', label: 'AE Bloom Grow' },
-    { id: 'ae-tracking', label: 'AE Tracking' },
+    { id: 'ae-ember-type', label: 'AE Crimson-White' },
+    { id: 'ae-crimson-split', label: 'AE Split Crimson' },
+    { id: 'ae-word-blur', label: 'AE Word Blur' },
+    { id: 'ae-glow-drift', label: 'AE Soft Halo' },
     { id: 'fade-in', label: 'Fade In' },
     { id: 'slide-up', label: 'Slide Up' },
     { id: 'pop', label: 'Pop' },
@@ -885,7 +873,39 @@ export function StudioWorkspace({
           })}
         </div>
 
-        <div className="p-3 border-t border-zinc-200 shrink-0 bg-zinc-50">
+        <div className="p-3 border-t border-zinc-200 shrink-0 bg-zinc-50 space-y-2">
+          {onAiModelChange && (
+            <div className="flex items-center gap-2">
+              <label
+                htmlFor="studio-ai-model"
+                className="text-[11px] font-medium text-zinc-500 whitespace-nowrap shrink-0"
+              >
+                AI Model
+              </label>
+              <select
+                id="studio-ai-model"
+                value={aiModel}
+                onChange={(e) => onAiModelChange(e.target.value)}
+                className="flex-1 min-w-0 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-800 focus:outline-none focus:border-zinc-950 cursor-pointer truncate"
+              >
+                <option value="auto">Auto (Best)</option>
+                {aiModels
+                  .filter((m) => m.id !== 'auto')
+                  .map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                {aiModel !== 'auto' && !aiModels.some((m) => m.id === aiModel) && (
+                  <option value={aiModel}>
+                    {aiModel.startsWith('openrouter:')
+                      ? `OpenRouter · ${aiModel.slice('openrouter:'.length)}`
+                      : aiModel}
+                  </option>
+                )}
+              </select>
+            </div>
+          )}
           <button
             type="button"
             disabled={reanalyzing}
@@ -4301,12 +4321,9 @@ export function StudioWorkspace({
                   <div className="grid grid-cols-2 gap-1.5">
                     {(
                       [
-                        { id: 'ae-glow', label: 'AE White Glow' },
-                        { id: 'ae-amber', label: 'AE Amber Glow' },
-                        { id: 'ae-cyan', label: 'AE Ice Cyan' },
-                        { id: 'ae-violet', label: 'AE Neon Violet' },
-                        { id: 'ae-emerald', label: 'AE Matrix Green' },
-                        { id: 'ae-crimson', label: 'AE Crimson Glow' },
+                        { id: 'ae-crimson-halo', label: 'AE Crimson Halo' },
+                        { id: 'ae-white-halo', label: 'AE Soft White' },
+                        { id: 'ae-ember-red', label: 'AE Crimson Neon' },
                         { id: 'white-box', label: 'White Label' },
                         { id: 'banner', label: 'Dark Banner' },
                         { id: 'bold-white', label: 'Bold White' },

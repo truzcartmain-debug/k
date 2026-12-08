@@ -11,7 +11,7 @@ interface AuthModalProps {
   initialSettings: AnalysisSettings;
   initialAutoAnalyze: boolean;
   initialSelectedUploadPresetId: string;
-  onAuthSuccess: (user: AuthUser, token: string, data: UserSavedData) => void;
+  onAuthSuccess: (user: AuthUser, token: string, data: UserSavedData, mediaToken?: string) => void;
 }
 
 export function AuthModal({
@@ -97,13 +97,14 @@ export function AuthModal({
         error?: string;
         user?: AuthUser;
         token?: string;
+        mediaToken?: string;
         data?: UserSavedData;
       };
       if (!res.ok || !json.user || !json.token) {
         throw new Error(json.error || 'Authentication failed. Please try again.');
       }
       setPassword('');
-      onAuthSuccess(json.user, json.token, json.data || { presets: [] });
+      onAuthSuccess(json.user, json.token, json.data || { presets: [] }, json.mediaToken);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Something went wrong.');

@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { CaptionBeat, ClipCandidate, SplitRegionConfig, VideoProject } from '../types';
 import { formatTimecode } from '../utils/format';
-import { apiUrl } from '../lib/api';
+import { apiUrl, mediaUrl } from '../lib/api';
 import { fetchBinaryInChunks } from '../lib/download';
 import { SFX_BY_ID } from '../data/sfxLibrary';
 
@@ -57,40 +57,79 @@ function computeSplitVideoStyle(
   };
 }
 
-function getAeGlowClass(style?: string): string {
+function normalizeAeStyle(style?: string): string {
   switch (style) {
     case 'ae-glow':
-      return 'ae-deep-glow-text';
-    case 'ae-amber':
-      return 'ae-amber-glow-text';
     case 'ae-cyan':
-      return 'ae-cyan-glow-text';
+      return 'ae-white-halo';
+    case 'ae-amber':
     case 'ae-violet':
-      return 'ae-violet-glow-text';
     case 'ae-emerald':
-      return 'ae-emerald-glow-text';
     case 'ae-crimson':
-      return 'ae-crimson-glow-text';
+      return 'ae-crimson-halo';
+    default:
+      return style || 'hormozi';
+  }
+}
+
+function normalizeAeAnim(anim?: string): string {
+  switch (anim) {
+    case 'ae-char-wave':
+      return 'ae-ember-type';
+    case 'ae-glitch':
+    case 'ae-swirl-in':
+      return 'ae-crimson-split';
+    case 'ae-word-snap':
+    case 'ae-wipe-reveal':
+    case 'ae-skew-wipe':
+    case 'ae-cinematic-fade':
+      return 'ae-word-blur';
+    case 'ae-glow-fade':
+    case 'ae-grow':
+    case 'ae-bloom-grow':
+    case 'ae-tracking':
+    case 'ae-drip-glow':
+      return 'ae-glow-drift';
+    default:
+      return anim || 'word-pop';
+  }
+}
+
+function getAeGlowClass(style?: string): string {
+  const norm = normalizeAeStyle(style);
+  switch (norm) {
+    case 'ae-crimson-halo':
+      return 'ae-crimson-halo-text';
+    case 'ae-white-halo':
+      return 'ae-white-halo-text';
+    case 'ae-ember-red':
+      return 'ae-ember-red-text';
     default:
       return '';
   }
 }
 
 function isAeGlowPreset(style?: string): boolean {
-  return (
-    style === 'ae-glow' ||
-    style === 'ae-amber' ||
-    style === 'ae-cyan' ||
-    style === 'ae-violet' ||
-    style === 'ae-emerald' ||
-    style === 'ae-crimson'
-  );
+  const norm = normalizeAeStyle(style);
+  return norm === 'ae-crimson-halo' || norm === 'ae-white-halo' || norm === 'ae-ember-red';
+}
+
+function getCrimsonSplitStartIdx(words: string[], emphasisLower?: string): number {
+  if (words.length <= 1) return words.length;
+  if (emphasisLower) {
+    const matchIdx = words.findIndex((w) => {
+      const clean = w.replace(/[^a-z0-9']/gi, '').toLowerCase();
+      return clean === emphasisLower || w.toLowerCase().includes(emphasisLower);
+    });
+    if (matchIdx > 0) return matchIdx;
+  }
+  return Math.max(1, Math.ceil(words.length * 0.55));
 }
 
 function renderStaggeredAeChars(
   text: string,
   animClass: string,
-  stepMs = 24,
+  stepMs = 22,
   startCharIndex = 0
 ): React.ReactNode {
   const words = text.split(/(\s+)/);
@@ -108,7 +147,7 @@ function renderStaggeredAeChars(
             <span
               key={`ch_${pIdx}_${cIdx}`}
               className={`inline-block ${animClass}`}
-              style={{ animationDelay: `${Math.min(idx, 36) * stepMs}ms` }}
+              style={{ animationDelay: `${Math.min(idx, 40) * stepMs}ms` }}
             >
               {ch}
             </span>
@@ -157,9 +196,9 @@ export function ClipPlayer({
 
   const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
   const directVideoSrc = useMemo(() => {
-    const base = apiUrl(project.sourceUrl);
+    const base = mediaUrl(project.sourceUrl || `/api/videos/${encodeURIComponent(project.id)}/preview`);
     return videoRetryNonce > 0 ? `${base}${base.includes('?') ? '&' : '?'}v=${videoRetryNonce}` : base;
-  }, [project.sourceUrl, videoRetryNonce]);
+  }, [project.id, project.sourceUrl, videoRetryNonce]);
   const videoSrc = blobFallbackUrl || previewFallbackUrl || directVideoSrc;
 
   useEffect(() => {
@@ -181,10 +220,14 @@ export function ClipPlayer({
     setVideoError(null);
     if (switchedSplit) {
       setVideoReady(false);
-    } else if (videoRef.current && videoRef.current.readyState >= 2) {
-      setVideoReady(true);
     }
-  }, [clip.cropMode]);
+    const checkRaf = window.requestAnimationFrame(() => {
+      if (videoRef.current && videoRef.current.readyState >= 2) {
+        setVideoReady(true);
+      }
+    });
+    return () => window.cancelAnimationFrame(checkRaf);
+  }, [clip.cropMode, videoSrc, clip.id]);
 
   useEffect(() => {
     return () => {
@@ -204,18 +247,20 @@ export function ClipPlayer({
         ? 'decode'
         : mediaCode === 4
         ? 'unsupported format'
-        : 'stream error';
+        : 'stream timeout';
 
-    const transcodeSrc = apiUrl(`/api/videos/${encodeURIComponent(project.id)}/preview?forceTranscode=1`);
+    const transcodePath = `/api/videos/${encodeURIComponent(project.id)}/preview?forceTranscode=1`;
+    const transcodeSrc = mediaUrl(transcodePath);
 
     if (recoveryStageRef.current === 'direct') {
       recoveringRef.current = true;
       try {
-        if (mediaCode !== 3 && mediaCode !== 4) {
+        // Try authenticated chunked blob fetch first unless decoder explicitly failed on raw stream
+        if (mediaCode !== 3) {
           recoveryStageRef.current = 'blob';
           try {
             const videoBlob = await fetchBinaryInChunks(
-              directVideoSrc,
+              project.sourceUrl || `/api/videos/${encodeURIComponent(project.id)}/preview`,
               'video/mp4'
             );
             const nextUrl = URL.createObjectURL(videoBlob);
@@ -255,7 +300,7 @@ export function ClipPlayer({
       recoveringRef.current = true;
       recoveryStageRef.current = 'transcode_blob';
       try {
-        const videoBlob = await fetchBinaryInChunks(transcodeSrc, 'video/mp4');
+        const videoBlob = await fetchBinaryInChunks(transcodePath, 'video/mp4');
         const nextUrl = URL.createObjectURL(videoBlob);
         setBlobFallbackUrl(nextUrl);
         setVideoError(null);
@@ -273,6 +318,22 @@ export function ClipPlayer({
     recoveryStageRef.current = 'exhausted';
     setVideoError(`Video preview failed to load (${codeLabel}).`);
   };
+
+  // Watchdog: if <video> stalls silently (e.g., unsupported codec or blocked 3P cookie without firing onError), escalate recovery
+  useEffect(() => {
+    if (videoReady || videoError) return;
+    const timer = window.setTimeout(() => {
+      const vid = videoRef.current;
+      if (vid && vid.readyState >= 2) {
+        setVideoReady(true);
+        return;
+      }
+      if (recoveryStageRef.current !== 'exhausted') {
+        void handleVideoElementError();
+      }
+    }, 4500);
+    return () => window.clearTimeout(timer);
+  }, [videoReady, videoError, videoSrc]);
 
   const secondaryProject = useMemo(() => {
     if (clip.cropMode !== 'split' || clip.splitSource !== 'project' || !clip.splitSecondaryProjectId) {
@@ -502,7 +563,11 @@ export function ClipPlayer({
 
   const activeCaption: CaptionBeat | undefined = useMemo(() => {
     if (clip.captionStyle === 'none') return undefined;
-    return clip.captions.find((b) => captionTime >= b.start && captionTime <= b.end);
+    return clip.captions.find((b, idx) => {
+      const next = clip.captions[idx + 1];
+      const touchesNext = Boolean(next && Math.abs(next.start - b.end) < 0.02);
+      return captionTime >= b.start && (touchesNext ? captionTime < b.end : captionTime <= b.end);
+    });
   }, [clip.captions, clip.captionStyle, captionTime]);
 
   // Pointer dragging on timeline
@@ -567,34 +632,33 @@ export function ClipPlayer({
       : 'text-base sm:text-lg';
 
   const renderStyledCaption = (beat: CaptionBeat) => {
-    const isSpeedViral = clip.captionStyle === 'speed-viral';
-    const isAeGlowStyle = isAeGlowPreset(clip.captionStyle);
-    const aeGlowClass = getAeGlowClass(clip.captionStyle);
+    const resolvedStyle = normalizeAeStyle(clip.captionStyle);
+    const isSpeedViral = resolvedStyle === 'speed-viral';
+    const isAeGlowStyle = isAeGlowPreset(resolvedStyle);
+    const aeGlowClass = getAeGlowClass(resolvedStyle);
+    // Reference video preserves natural sentence/mixed case for AE glow typography
     const raw =
-      clip.captionStyle === 'hormozi' ||
+      resolvedStyle === 'hormozi' ||
       isSpeedViral ||
-      isAeGlowStyle ||
-      clip.captionStyle === 'reaction-pop' ||
-      clip.captionStyle === 'neon'
+      resolvedStyle === 'reaction-pop' ||
+      resolvedStyle === 'neon'
         ? beat.text.toUpperCase()
         : beat.text;
     const words = raw.split(/\s+/).filter(Boolean);
     if (words.length === 0) return null;
 
     const emphasis = beat.emphasisWord?.trim().toLowerCase();
-    const anim = clip.captionAnimation || 'word-pop';
+    const anim = normalizeAeAnim(clip.captionAnimation || 'word-pop');
     const mode = clip.captionMode || 'phrase';
 
     const getSpeedWordColorClass = (word: string, wordIdx: number, beatIdxVal: number): string => {
       const trimmed = word.trim();
       const rawLower = trimmed.toLowerCase();
       const clean = rawLower.replace(/[^a-z0-9*']/gi, '');
-      // Bracketed/asterisk narrator/action callouts like *THE COPS PULLED UP*
       const isCalloutBeat = raw.trim().startsWith('*') || raw.trim().startsWith('[');
       if (isCalloutBeat || trimmed.startsWith('*') || trimmed.endsWith('*') || trimmed.startsWith('[')) {
         return 'text-[#00E5FF] italic';
       }
-      // Anger / intense / profanity / alert words -> Crimson Red
       if (
         /\*/.test(trimmed) ||
         /^(fuck|fucking|shit|bitch|ass|hell|damn|stop|die|dead|dying|wasted|busted|kill|killed|crash|cops|police|fire|rage|crazy|wtf|no+|oh\s*sh|bruh)$/i.test(
@@ -603,7 +667,6 @@ export function ClipPlayer({
       ) {
         return 'text-[#FF2A2A]';
       }
-      // Connectors stay crisp white
       const isConnector = /^(i|im|i'm|a|an|the|this|that|you|your|you're|my|me|we|us|to|in|on|at|of|for|and|or|but|so|is|are|was|be|it|it's|bro|see|now|here|get|got)$/i.test(
         clean
       );
@@ -630,14 +693,26 @@ export function ClipPlayer({
     // Resolve exact per-word voice timestamps (falling back to char-weighted spans if manual/legacy)
     const wordTimings = (() => {
       if (beat.words && beat.words.length === words.length) {
-        let cursor = beat.start;
-        return words.map((text, idx) => {
-          const rw = beat.words![idx];
-          const start = Math.max(cursor, rw.start);
-          const end = Math.max(start + 0.04, rw.end);
-          cursor = end;
-          return { text, start, end };
-        });
+        const firstRaw = Number(beat.words[0]?.start);
+        const lastRaw = Number(beat.words[beat.words.length - 1]?.end);
+        const hasSaneRange =
+          Number.isFinite(firstRaw) &&
+          Number.isFinite(lastRaw) &&
+          lastRaw > beat.start - 0.5 &&
+          firstRaw < beat.end + 0.5;
+        if (hasSaneRange) {
+          let cursor = beat.start;
+          const mapped = words.map((text, idx) => {
+            const rw = beat.words![idx];
+            const start = Math.max(cursor, Math.min(beat.end - 0.04, rw.start));
+            const end = Math.max(start + 0.04, Math.min(beat.end, rw.end));
+            cursor = end;
+            return { text, start, end };
+          });
+          if ((mapped[mapped.length - 1]?.end ?? 0) - (mapped[0]?.start ?? 0) >= Math.min(0.12, (beat.end - beat.start) * 0.5)) {
+            return mapped;
+          }
+        }
       }
       const beatDuration = Math.max(0.08, beat.end - beat.start);
       const weights = words.map((w) => Math.max(2, w.replace(/[^a-z0-9]/gi, '').length) + 1.5);
@@ -676,80 +751,56 @@ export function ClipPlayer({
     const reactionHighlight = reactionHighlights[beatIdx % reactionHighlights.length];
 
     const highlightClass =
-      clip.captionStyle === 'reaction-pop' || isSpeedViral
+      resolvedStyle === 'reaction-pop' || isSpeedViral
         ? reactionHighlight
-        : clip.captionStyle === 'ae-amber'
-        ? 'text-amber-200 drop-shadow-[0_0_18px_rgba(251,191,36,0.95)]'
-        : clip.captionStyle === 'ae-cyan'
-        ? 'text-cyan-200 drop-shadow-[0_0_18px_rgba(34,211,238,0.95)]'
-        : clip.captionStyle === 'ae-violet'
-        ? 'text-fuchsia-200 drop-shadow-[0_0_18px_rgba(217,70,239,0.95)]'
-        : clip.captionStyle === 'ae-emerald'
-        ? 'text-emerald-200 drop-shadow-[0_0_18px_rgba(74,222,128,0.95)]'
-        : clip.captionStyle === 'ae-crimson'
-        ? 'text-red-200 drop-shadow-[0_0_18px_rgba(248,113,113,0.95)]'
-        : isAeGlowStyle
-        ? 'text-white drop-shadow-[0_0_18px_rgba(255,255,255,0.95)]'
-        : clip.captionStyle === 'hormozi'
+        : resolvedStyle === 'ae-crimson-halo' || resolvedStyle === 'ae-ember-red'
+        ? 'ae-crimson-accent'
+        : resolvedStyle === 'ae-white-halo'
+        ? 'ae-white-halo-text'
+        : resolvedStyle === 'hormozi'
         ? 'text-lime-400'
-        : clip.captionStyle === 'neon'
+        : resolvedStyle === 'neon'
         ? 'text-amber-300'
-        : clip.captionStyle === 'clean'
+        : resolvedStyle === 'clean'
         ? 'text-emerald-700'
         : 'text-lime-300';
 
     const pillActiveClass =
-      clip.captionStyle === 'reaction-pop' || isSpeedViral
+      resolvedStyle === 'reaction-pop' || isSpeedViral
         ? 'bg-green-500 text-slate-950 px-1.5 py-0.5 rounded-md [text-shadow:none]'
-        : clip.captionStyle === 'ae-amber'
-        ? 'bg-amber-300 text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(251,191,36,0.85)] [text-shadow:none]'
-        : clip.captionStyle === 'ae-cyan'
-        ? 'bg-cyan-300 text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(34,211,238,0.85)] [text-shadow:none]'
-        : clip.captionStyle === 'ae-violet'
-        ? 'bg-fuchsia-400 text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(217,70,239,0.85)] [text-shadow:none]'
-        : clip.captionStyle === 'ae-emerald'
-        ? 'bg-emerald-400 text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(74,222,128,0.85)] [text-shadow:none]'
-        : clip.captionStyle === 'ae-crimson'
-        ? 'bg-red-400 text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(248,113,113,0.85)] [text-shadow:none]'
+        : resolvedStyle === 'ae-crimson-halo' || resolvedStyle === 'ae-ember-red'
+        ? 'bg-red-500 text-white px-1.5 py-0.5 rounded-md shadow-[0_0_18px_rgba(239,68,68,0.85)] [text-shadow:none]'
         : isAeGlowStyle
         ? 'bg-white text-slate-950 px-1.5 py-0.5 rounded-md shadow-[0_0_16px_rgba(255,255,255,0.8)] [text-shadow:none]'
-        : clip.captionStyle === 'neon'
+        : resolvedStyle === 'neon'
         ? 'bg-amber-400 text-slate-950 px-1.5 py-0.5 rounded-md [text-shadow:none]'
-        : clip.captionStyle === 'clean'
+        : resolvedStyle === 'clean'
         ? 'bg-emerald-600 text-white px-1.5 py-0.5 rounded-md [text-shadow:none]'
         : 'bg-lime-400 text-slate-950 px-1.5 py-0.5 rounded-md [text-shadow:none]';
 
     const glowShadowClass =
-      clip.captionStyle === 'neon'
+      resolvedStyle === 'neon'
         ? 'drop-shadow-[0_0_10px_rgba(251,191,36,0.9)]'
-        : clip.captionStyle === 'ae-amber'
-        ? 'drop-shadow-[0_0_16px_rgba(251,191,36,0.95)]'
-        : clip.captionStyle === 'ae-cyan'
-        ? 'drop-shadow-[0_0_16px_rgba(34,211,238,0.95)]'
-        : clip.captionStyle === 'ae-violet'
-        ? 'drop-shadow-[0_0_16px_rgba(217,70,239,0.95)]'
-        : clip.captionStyle === 'ae-emerald'
-        ? 'drop-shadow-[0_0_16px_rgba(74,222,128,0.95)]'
-        : clip.captionStyle === 'ae-crimson'
-        ? 'drop-shadow-[0_0_16px_rgba(248,113,113,0.95)]'
+        : resolvedStyle === 'ae-crimson-halo' || resolvedStyle === 'ae-ember-red'
+        ? 'drop-shadow-[0_0_16px_rgba(255,59,59,0.95)]'
         : isAeGlowStyle
-        ? 'drop-shadow-[0_0_16px_rgba(255,255,255,0.95)]'
-        : clip.captionStyle === 'clean'
+        ? 'drop-shadow-[0_0_14px_rgba(255,255,255,0.92)]'
+        : resolvedStyle === 'clean'
         ? 'drop-shadow-[0_0_8px_rgba(16,185,129,0.5)]'
         : 'drop-shadow-[0_0_10px_rgba(163,230,53,0.9)]';
 
     const containerStyle =
-      clip.captionStyle === 'clean'
+      resolvedStyle === 'clean'
         ? 'bg-white/95 text-slate-950 px-3.5 py-1.5 rounded-lg shadow-lg font-bold tracking-tight'
-        : clip.captionStyle === 'serif'
+        : resolvedStyle === 'serif'
         ? 'bg-black/80 text-slate-50 px-3 py-1 rounded font-serif tracking-normal'
         : isAeGlowStyle
-        ? `${aeGlowClass} font-sans font-extrabold tracking-tight`
+        ? `${aeGlowClass} font-sans font-semibold tracking-tight px-2.5 py-1`
         : isSpeedViral
         ? 'text-white font-display font-extrabold tracking-[-0.02em] [text-shadow:0_3px_0_#090D11,0_-2px_0_#090D11,3px_0_0_#090D11,-3px_0_0_#090D11,2px_2px_0_#090D11,-2px_-2px_0_#090D11,0_6px_14px_rgba(0,0,0,0.95)]'
         : 'text-white font-display font-bold tracking-tight [text-shadow:0_2px_0_#090D11,0_-1px_0_#090D11,2px_0_0_#090D11,-2px_0_0_#090D11,0_4px_12px_rgba(0,0,0,0.95)]';
 
-    const fallbackAeGlow = isAeGlowStyle || clip.captionStyle === 'clean' ? '' : 'ae-deep-glow-text';
+    const fallbackAeGlow = isAeGlowStyle || resolvedStyle === 'clean' ? '' : 'ae-white-halo-text';
 
     if (mode === 'single-word') {
       if (activeWordIdx < 0) return null;
@@ -773,28 +824,14 @@ export function ClipPlayer({
           ? 'animate-klip-pill'
           : anim === 'glow-sweep' || anim === 'glow'
           ? 'animate-klip-glow-pulse'
-          : anim === 'ae-glow-fade'
-          ? `animate-klip-ae-glow-fade ${fallbackAeGlow}`
-          : anim === 'ae-grow'
-          ? 'animate-klip-ae-grow'
-          : anim === 'ae-bloom-grow'
-          ? `animate-klip-ae-bloom-grow ${fallbackAeGlow}`
+          : anim === 'ae-word-blur'
+          ? 'animate-klip-ae-word-blur'
+          : anim === 'ae-crimson-split'
+          ? 'animate-klip-ae-crimson-split'
+          : anim === 'ae-glow-drift'
+          ? `animate-klip-ae-glow-drift ${fallbackAeGlow}`
           : anim === 'fade-in'
           ? 'animate-klip-fade-in'
-          : anim === 'ae-tracking'
-          ? 'animate-klip-ae-tracking'
-          : anim === 'ae-skew-wipe'
-          ? 'animate-klip-ae-skew-wipe'
-          : anim === 'ae-glitch'
-          ? 'animate-klip-ae-glitch'
-          : anim === 'ae-wipe-reveal'
-          ? 'animate-klip-ae-wipe-reveal'
-          : anim === 'ae-word-snap'
-          ? 'animate-klip-ae-word-snap'
-          : anim === 'ae-cinematic-fade'
-          ? 'animate-klip-ae-cinematic-fade'
-          : anim === 'ae-drip-glow'
-          ? `animate-klip-ae-drip-glow ${fallbackAeGlow}`
           : anim === 'bounce'
           ? 'animate-klip-bounce'
           : anim === 'word-pop' || anim === 'pop'
@@ -805,6 +842,10 @@ export function ClipPlayer({
         ? getSpeedWordColorClass(currentWord, activeWordIdx, beatIdx)
         : undefined;
 
+      const isCrimsonSplitWord =
+        anim === 'ae-crimson-split' &&
+        (isEmph || (words.length > 1 && activeWordIdx >= getCrimsonSplitStartIdx(words, emphasis)));
+
       const wordInnerClass =
         anim === 'word-pill'
           ? `inline-block ${pillActiveClass}`
@@ -812,15 +853,21 @@ export function ClipPlayer({
           ? `${speedSingleColor || highlightClass} ${glowShadowClass}`
           : isSpeedViral
           ? speedSingleColor
-          : isEmph || anim === 'karaoke' || anim === 'zoom-slam' || anim === 'blur-slam'
-          ? highlightClass
+          : isCrimsonSplitWord || isEmph || anim === 'karaoke' || anim === 'zoom-slam' || anim === 'blur-slam'
+          ? anim === 'ae-crimson-split'
+            ? 'ae-crimson-accent'
+            : highlightClass
           : undefined;
 
       const wordContent =
-        anim === 'ae-char-wave'
-          ? renderStaggeredAeChars(currentWord, 'animate-klip-ae-char-wave', 24)
-          : anim === 'ae-swirl-in'
-          ? renderStaggeredAeChars(currentWord, 'animate-klip-ae-swirl-in', 24)
+        anim === 'ae-ember-type'
+          ? renderStaggeredAeChars(
+              currentWord,
+              resolvedStyle === 'ae-ember-red' || isEmph
+                ? 'animate-klip-ae-ember-red-type'
+                : 'animate-klip-ae-ember-type',
+              22
+            )
           : currentWord;
 
       return (
@@ -846,42 +893,40 @@ export function ClipPlayer({
         ? 'animate-klip-blur-slam'
         : anim === 'slide-up'
         ? 'animate-klip-slide-up'
-        : anim === 'ae-glow-fade'
-        ? `animate-klip-ae-glow-fade ${fallbackAeGlow}`
-        : anim === 'ae-grow'
-        ? 'animate-klip-ae-grow'
-        : anim === 'ae-bloom-grow'
-        ? `animate-klip-ae-bloom-grow ${fallbackAeGlow}`
+        : anim === 'ae-glow-drift'
+        ? `animate-klip-ae-glow-drift ${fallbackAeGlow}`
         : anim === 'fade-in'
         ? 'animate-klip-fade-in'
-        : anim === 'ae-tracking'
-        ? 'animate-klip-ae-tracking'
-        : anim === 'ae-skew-wipe'
-        ? 'animate-klip-ae-skew-wipe'
-        : anim === 'ae-glitch'
-        ? 'animate-klip-ae-glitch'
-        : anim === 'ae-wipe-reveal'
-        ? 'animate-klip-ae-wipe-reveal'
-        : anim === 'ae-cinematic-fade'
-        ? 'animate-klip-ae-cinematic-fade'
-        : anim === 'ae-drip-glow'
-        ? `animate-klip-ae-drip-glow ${fallbackAeGlow}`
         : '';
 
-    let charWaveCursor = 0;
+    const crimsonSplitStart = getCrimsonSplitStartIdx(words, emphasis);
+    let charEmberCursor = 0;
 
     return (
       <div
         key={`${beat.id}_${anim}`}
-        className={`inline-block max-w-[88%] text-center leading-tight ${captionSizeClass} ${containerStyle} ${entranceClass}`}
+        className={`inline-block max-w-[88%] text-center leading-snug ${captionSizeClass} ${containerStyle} ${entranceClass}`}
       >
         {words.map((word, i) => {
           const cleanWord = word.replace(/[^a-z0-9']/gi, '').toLowerCase();
           const isEmph = Boolean(
             emphasis && (cleanWord === emphasis || word.toLowerCase().includes(emphasis))
           );
+          const isCrimsonClause =
+            anim === 'ae-crimson-split'
+              ? i >= crimsonSplitStart || isEmph
+              : resolvedStyle === 'ae-crimson-halo'
+              ? isEmph || (words.length >= 4 && i >= crimsonSplitStart && !emphasis)
+              : false;
+
           const speedColor = isSpeedViral ? getSpeedWordColorClass(word, i, beatIdx) : '';
-          const baseWordTone = isSpeedViral ? speedColor : isEmph ? highlightClass : '';
+          const baseWordTone = isSpeedViral
+            ? speedColor
+            : isCrimsonClause
+            ? 'ae-crimson-accent'
+            : isEmph
+            ? highlightClass
+            : '';
 
           const wt = wordTimings[i];
           const isSpeakingNow =
@@ -890,33 +935,38 @@ export function ClipPlayer({
           let wordClass = baseWordTone;
           let renderedWord: React.ReactNode = word;
 
-          if (anim === 'ae-char-wave' || anim === 'ae-swirl-in') {
+          if (anim === 'ae-ember-type') {
+            // Frame 00:00-00:01: Staggered L->R character blur + crimson glow -> crisp white (or red on emphasis)
             const charAnimCls =
-              anim === 'ae-char-wave' ? 'animate-klip-ae-char-wave' : 'animate-klip-ae-swirl-in';
-            renderedWord = renderStaggeredAeChars(word, charAnimCls, 22, charWaveCursor);
-            charWaveCursor += Array.from(word).length;
-            wordClass = `inline-block ${
-              isSpeakingNow ? (isSpeedViral ? speedColor : isAeGlowStyle ? '' : highlightClass) : baseWordTone
-            }`;
-          } else if (anim === 'ae-word-snap') {
+              resolvedStyle === 'ae-ember-red' || isCrimsonClause || isEmph
+                ? 'animate-klip-ae-ember-red-type'
+                : 'animate-klip-ae-ember-type';
+            renderedWord = renderStaggeredAeChars(word, charAnimCls, 22, charEmberCursor);
+            charEmberCursor += Array.from(word).length;
+            wordClass = `inline-block ${baseWordTone}`;
+          } else if (anim === 'ae-word-blur') {
+            // Frame 00:02-00:05: Words appear synced to voice unblurring from Gaussian blur
             const revealed = i <= activeWordIdx;
             wordClass = revealed
-              ? `inline-block animate-klip-ae-word-snap ${
-                  i === activeWordIdx ? (isSpeedViral ? speedColor : highlightClass) : baseWordTone
+              ? `inline-block animate-klip-ae-word-blur ${
+                  isEmph ? highlightClass : baseWordTone
                 }`
-              : `inline-block opacity-15 ${baseWordTone}`;
-          } else if (
-            anim === 'ae-skew-wipe' ||
-            anim === 'ae-glitch' ||
-            anim === 'ae-wipe-reveal' ||
-            anim === 'ae-cinematic-fade' ||
-            anim === 'ae-drip-glow'
-          ) {
-            wordClass = `inline-block transition-transform duration-100 ${
-              isSpeakingNow
-                ? `scale-[1.05] ${isSpeedViral ? speedColor : isAeGlowStyle ? '' : highlightClass}`
-                : baseWordTone
-            }`;
+              : `inline-block opacity-0`;
+          } else if (anim === 'ae-crimson-split') {
+            // Frame 00:06-00:07: Crisp white lead clause + glowing crimson-red second clause with soft blur reveal
+            const revealed = i <= activeWordIdx;
+            wordClass = revealed
+              ? `inline-block ${
+                  isCrimsonClause
+                    ? 'animate-klip-ae-crimson-split ae-crimson-accent'
+                    : 'animate-klip-ae-word-blur ae-white-halo-text'
+                }`
+              : `inline-block opacity-0`;
+          } else if (anim === 'ae-glow-drift') {
+            wordClass =
+              i <= activeWordIdx
+                ? `inline-block transition-all duration-200 opacity-100 ${baseWordTone}`
+                : `inline-block opacity-45 transition-opacity duration-200 ${baseWordTone}`;
           } else if (anim === 'word-pop') {
             wordClass = isSpeakingNow
               ? `inline-block origin-center px-[1px] scale-[1.14] ${isSpeedViral ? speedColor : highlightClass} transition-transform duration-75`
@@ -956,24 +1006,6 @@ export function ClipPlayer({
                     i === activeWordIdx ? 'animate-klip-glow-pulse' : ''
                   }`
                 : `opacity-80 ${baseWordTone}`;
-          } else if (anim === 'ae-glow-fade' || anim === 'ae-bloom-grow') {
-            wordClass =
-              i <= activeWordIdx
-                ? `inline-block transition-all duration-200 opacity-100 ${
-                    i === activeWordIdx
-                      ? 'drop-shadow-[0_0_16px_rgba(255,255,255,0.95)] scale-[1.03]'
-                      : baseWordTone
-                  }`
-                : `inline-block opacity-45 transition-opacity duration-200 ${baseWordTone}`;
-          } else if (anim === 'ae-grow' || anim === 'ae-tracking') {
-            wordClass =
-              i <= activeWordIdx
-                ? `inline-block transition-transform duration-150 ${
-                    isSpeakingNow
-                      ? `scale-[1.06] ${isSpeedViral ? speedColor : isAeGlowStyle ? '' : highlightClass}`
-                      : baseWordTone
-                  }`
-                : `inline-block opacity-65 ${baseWordTone}`;
           } else if (anim === 'fade-in') {
             wordClass =
               i <= activeWordIdx
@@ -1118,11 +1150,23 @@ export function ClipPlayer({
     const vid = videoRef.current;
     if (!vid) return;
     const initSeek = clip.startTime <= 0.01 && project.duration > 0.2 ? 0.02 : clip.startTime;
-    vid.currentTime = initSeek;
-    if (bgVideoRef.current) bgVideoRef.current.currentTime = initSeek;
-    if (bottomVideoRef.current) bottomVideoRef.current.currentTime = computeBottomTargetTime(initSeek);
+    if (Math.abs(vid.currentTime - initSeek) > 0.05) {
+      vid.currentTime = initSeek;
+    }
+    if (bgVideoRef.current && Math.abs(bgVideoRef.current.currentTime - initSeek) > 0.08) {
+      bgVideoRef.current.currentTime = initSeek;
+    }
+    if (bottomVideoRef.current) {
+      const bt = computeBottomTargetTime(initSeek);
+      if (Math.abs(bottomVideoRef.current.currentTime - bt) > 0.08) {
+        bottomVideoRef.current.currentTime = bt;
+      }
+    }
     setLiveTime(clip.startTime);
     setVideoError(null);
+    if (vid.readyState >= 2) {
+      setVideoReady(true);
+    }
   };
 
   return (
@@ -1187,6 +1231,22 @@ export function ClipPlayer({
                       setVideoReady(true);
                       setVideoError(null);
                     }}
+                    onCanPlayThrough={() => {
+                      setVideoReady(true);
+                      setVideoError(null);
+                    }}
+                    onPlay={() => setIsPlaying(true)}
+                    onPause={() => setIsPlaying(false)}
+                    onPlaying={() => {
+                      setIsPlaying(true);
+                      setVideoReady(true);
+                      setVideoError(null);
+                    }}
+                    onSeeked={() => {
+                      if (videoRef.current && videoRef.current.readyState >= 2) {
+                        setVideoReady(true);
+                      }
+                    }}
                     onError={handleVideoElementError}
                     onTimeUpdate={() => {
                       if (videoRef.current && videoRef.current.paused) {
@@ -1211,7 +1271,7 @@ export function ClipPlayer({
                 >
                   <video
                     ref={bottomVideoRef}
-                    src={secondaryProject ? apiUrl(secondaryProject.sourceUrl) : videoSrc}
+                    src={secondaryProject ? mediaUrl(secondaryProject.sourceUrl) : videoSrc}
                     muted
                     playsInline
                     preload="auto"
@@ -1247,7 +1307,7 @@ export function ClipPlayer({
                     src={videoSrc}
                     muted
                     playsInline
-                    preload="auto"
+                    preload="metadata"
                     aria-hidden="true"
                     onLoadedMetadata={() => {
                       if (bgVideoRef.current) {
@@ -1273,6 +1333,22 @@ export function ClipPlayer({
                   onCanPlay={() => {
                     setVideoReady(true);
                     setVideoError(null);
+                  }}
+                  onCanPlayThrough={() => {
+                    setVideoReady(true);
+                    setVideoError(null);
+                  }}
+                  onPlay={() => setIsPlaying(true)}
+                  onPause={() => setIsPlaying(false)}
+                  onPlaying={() => {
+                    setIsPlaying(true);
+                    setVideoReady(true);
+                    setVideoError(null);
+                  }}
+                  onSeeked={() => {
+                    if (videoRef.current && videoRef.current.readyState >= 2) {
+                      setVideoReady(true);
+                    }
                   }}
                   onError={handleVideoElementError}
                   onTimeUpdate={() => {
@@ -1483,15 +1559,15 @@ export function ClipPlayer({
                 ? Math.max(5, Math.min(90, clip.onScreenTextY))
                 : defaultOsY);
 
-            const osStyle = clip.onScreenTextStyle || 'white-box';
+            const osStyle = normalizeAeStyle(clip.onScreenTextStyle || 'white-box');
             const isOsAeStyle = isAeGlowPreset(osStyle);
             const osAeGlowClass = getAeGlowClass(osStyle);
-            const osFallbackGlow = isOsAeStyle || osStyle === 'white-box' || osStyle === 'lime-box' ? '' : 'ae-deep-glow-text';
+            const osFallbackGlow = isOsAeStyle || osStyle === 'white-box' || osStyle === 'lime-box' ? '' : 'ae-white-halo-text';
             const osBoxClass =
               osStyle === 'white-box'
                 ? 'bg-white text-black px-3.5 py-1.5 rounded-lg shadow-xl border border-slate-200/80 font-display font-bold tracking-tight'
                 : isOsAeStyle
-                ? `${osAeGlowClass} font-sans font-extrabold uppercase tracking-tight px-2 py-1`
+                ? `${osAeGlowClass} font-sans font-semibold tracking-tight px-2.5 py-1`
                 : osStyle === 'bold-white'
                 ? 'text-white font-display font-bold tracking-tight [text-shadow:0_2px_10px_rgba(0,0,0,0.95),0_0_4px_rgba(0,0,0,1)]'
                 : osStyle === 'lime-box'
@@ -1500,7 +1576,7 @@ export function ClipPlayer({
                 ? 'bg-slate-900/75 text-slate-50 px-3 py-1 rounded-md border border-white/15 font-medium tracking-normal backdrop-blur-sm'
                 : 'bg-[#090D11]/85 text-white px-3.5 py-1.5 rounded-lg border border-white/15 shadow-xl font-display font-bold tracking-tight';
 
-            const osAnim = clip.onScreenTextAnimation || 'none';
+            const osAnim = normalizeAeAnim(clip.onScreenTextAnimation || 'none');
             const osAnimClass =
               osAnim === 'pop'
                 ? 'animate-klip-word-pop'
@@ -1508,26 +1584,10 @@ export function ClipPlayer({
                 ? 'animate-klip-zoom-slam'
                 : osAnim === 'glow'
                 ? 'animate-klip-glow-pulse'
-                : osAnim === 'ae-glow-fade'
-                ? `animate-klip-ae-glow-fade ${osFallbackGlow}`
-                : osAnim === 'ae-grow'
-                ? 'animate-klip-ae-grow'
-                : osAnim === 'ae-bloom-grow'
-                ? `animate-klip-ae-bloom-grow ${osFallbackGlow}`
+                : osAnim === 'ae-glow-drift'
+                ? `animate-klip-ae-glow-drift ${osFallbackGlow}`
                 : osAnim === 'fade-in'
                 ? 'animate-klip-fade-in'
-                : osAnim === 'ae-tracking'
-                ? 'animate-klip-ae-tracking'
-                : osAnim === 'ae-skew-wipe'
-                ? 'animate-klip-ae-skew-wipe'
-                : osAnim === 'ae-glitch'
-                ? 'animate-klip-ae-glitch'
-                : osAnim === 'ae-wipe-reveal'
-                ? 'animate-klip-ae-wipe-reveal'
-                : osAnim === 'ae-cinematic-fade'
-                ? 'animate-klip-ae-cinematic-fade'
-                : osAnim === 'ae-drip-glow'
-                ? `animate-klip-ae-drip-glow ${osFallbackGlow}`
                 : osAnim === 'slide-up'
                 ? 'animate-klip-slide-up'
                 : '';
@@ -1605,9 +1665,9 @@ export function ClipPlayer({
                         {wi < tokens.length - 1 ? ' ' : ''}
                       </React.Fragment>
                     ));
-                  } else if (osAnim === 'ae-word-snap') {
+                  } else if (osAnim === 'ae-word-blur') {
                     const tokens = item.text.trim().split(/\s+/).filter(Boolean);
-                    const revealWindow = Math.min(1.2, Math.max(0.3, (item.end - item.start) * 0.42));
+                    const revealWindow = Math.min(1.4, Math.max(0.35, (item.end - item.start) * 0.55));
                     const progress = Math.min(1, Math.max(0, (liveTime - item.start) / revealWindow));
                     const visibleCount = Math.max(1, Math.ceil(progress * tokens.length));
                     displayText = tokens.map((w, wi) => (
@@ -1615,7 +1675,7 @@ export function ClipPlayer({
                         <span
                           className={
                             wi < visibleCount
-                              ? 'inline-block animate-klip-ae-word-snap'
+                              ? 'inline-block animate-klip-ae-word-blur'
                               : 'inline-block opacity-0'
                           }
                         >
@@ -1624,10 +1684,45 @@ export function ClipPlayer({
                         {wi < tokens.length - 1 ? ' ' : ''}
                       </React.Fragment>
                     ));
-                  } else if (osAnim === 'ae-char-wave') {
-                    displayText = renderStaggeredAeChars(item.text, 'animate-klip-ae-char-wave', 22);
-                  } else if (osAnim === 'ae-swirl-in') {
-                    displayText = renderStaggeredAeChars(item.text, 'animate-klip-ae-swirl-in', 24);
+                  } else if (osAnim === 'ae-crimson-split') {
+                    const tokens = item.text.trim().split(/\s+/).filter(Boolean);
+                    const splitAt = Math.max(1, Math.ceil(tokens.length * 0.55));
+                    const revealWindow = Math.min(1.4, Math.max(0.35, (item.end - item.start) * 0.55));
+                    const progress = Math.min(1, Math.max(0, (liveTime - item.start) / revealWindow));
+                    const visibleCount = Math.max(1, Math.ceil(progress * tokens.length));
+                    displayText = tokens.map((w, wi) => (
+                      <React.Fragment key={wi}>
+                        <span
+                          className={
+                            wi < visibleCount
+                              ? wi >= splitAt
+                                ? 'inline-block animate-klip-ae-crimson-split ae-crimson-accent'
+                                : 'inline-block animate-klip-ae-word-blur ae-white-halo-text'
+                              : 'inline-block opacity-0'
+                          }
+                        >
+                          {w}
+                        </span>
+                        {wi < tokens.length - 1 ? ' ' : ''}
+                      </React.Fragment>
+                    ));
+                  } else if (osAnim === 'ae-ember-type') {
+                    displayText = renderStaggeredAeChars(
+                      item.text,
+                      osStyle === 'ae-ember-red'
+                        ? 'animate-klip-ae-ember-red-type'
+                        : 'animate-klip-ae-ember-type',
+                      22
+                    );
+                  } else if (osStyle === 'ae-crimson-halo') {
+                    const tokens = item.text.trim().split(/\s+/).filter(Boolean);
+                    const splitAt = Math.max(1, Math.ceil(tokens.length * 0.55));
+                    displayText = tokens.map((w, wi) => (
+                      <React.Fragment key={wi}>
+                        <span className={wi >= splitAt ? 'ae-crimson-accent' : undefined}>{w}</span>
+                        {wi < tokens.length - 1 ? ' ' : ''}
+                      </React.Fragment>
+                    ));
                   }
 
                   return (
@@ -1781,7 +1876,7 @@ export function ClipPlayer({
             {Array.from({ length: project.thumbnailCount || 8 }).map((_, idx) => (
               <img
                 key={idx}
-                src={apiUrl(`/api/videos/${project.id}/thumbnail/${idx}`)}
+                src={mediaUrl(`/api/videos/${project.id}/thumbnail/${idx}`)}
                 alt=""
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
