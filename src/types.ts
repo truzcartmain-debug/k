@@ -1,6 +1,19 @@
 export type AspectRatio = '9:16' | '1:1' | '16:9';
 export type CropMode = 'fill' | 'fit' | 'split';
-export type CaptionStyle = 'hormozi' | 'speed-viral' | 'reaction-pop' | 'ae-glow' | 'clean' | 'neon' | 'serif' | 'none';
+export type CaptionStyle =
+  | 'hormozi'
+  | 'speed-viral'
+  | 'reaction-pop'
+  | 'ae-glow'
+  | 'ae-amber'
+  | 'ae-cyan'
+  | 'ae-violet'
+  | 'ae-emerald'
+  | 'ae-crimson'
+  | 'clean'
+  | 'neon'
+  | 'serif'
+  | 'none';
 export type CaptionAnimation =
   | 'word-pop'
   | 'pop'
@@ -17,6 +30,14 @@ export type CaptionAnimation =
   | 'ae-bloom-grow'
   | 'fade-in'
   | 'ae-tracking'
+  | 'ae-char-wave'
+  | 'ae-skew-wipe'
+  | 'ae-glitch'
+  | 'ae-swirl-in'
+  | 'ae-wipe-reveal'
+  | 'ae-word-snap'
+  | 'ae-cinematic-fade'
+  | 'ae-drip-glow'
   | 'flip-in'
   | 'slide-up'
   | 'typewriter'
@@ -24,7 +45,18 @@ export type CaptionAnimation =
 export type CaptionMode = 'phrase' | 'single-word';
 export type CaptionPosition = 'bottom' | 'middle' | 'top';
 export type CaptionSize = 'sm' | 'md' | 'lg';
-export type OnScreenTextStyle = 'white-box' | 'ae-glow' | 'banner' | 'bold-white' | 'lime-box' | 'minimal';
+export type OnScreenTextStyle =
+  | 'white-box'
+  | 'ae-glow'
+  | 'ae-amber'
+  | 'ae-cyan'
+  | 'ae-violet'
+  | 'ae-emerald'
+  | 'ae-crimson'
+  | 'banner'
+  | 'bold-white'
+  | 'lime-box'
+  | 'minimal';
 export type OnScreenTextAnimation =
   | 'pop'
   | 'slide-up'
@@ -35,6 +67,14 @@ export type OnScreenTextAnimation =
   | 'ae-bloom-grow'
   | 'fade-in'
   | 'ae-tracking'
+  | 'ae-char-wave'
+  | 'ae-skew-wipe'
+  | 'ae-glitch'
+  | 'ae-swirl-in'
+  | 'ae-wipe-reveal'
+  | 'ae-word-snap'
+  | 'ae-cinematic-fade'
+  | 'ae-drip-glow'
   | 'typewriter'
   | 'none';
 export type OnScreenTextPosition = 'top' | 'upper-middle' | 'lower-middle';

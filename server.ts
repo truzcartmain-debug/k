@@ -162,7 +162,20 @@ interface ClipCandidate {
   endingEmoji?: string;
   pinnedTag?: string;
   watermark?: WatermarkConfig;
-  captionStyle: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
+  captionStyle:
+    | "hormozi"
+    | "speed-viral"
+    | "reaction-pop"
+    | "clean"
+    | "neon"
+    | "serif"
+    | "ae-glow"
+    | "ae-amber"
+    | "ae-cyan"
+    | "ae-violet"
+    | "ae-emerald"
+    | "ae-crimson"
+    | "none";
   captionAnimation?:
     | "word-pop"
     | "pop"
@@ -182,6 +195,14 @@ interface ClipCandidate {
     | "ae-bloom-grow"
     | "fade-in"
     | "ae-tracking"
+    | "ae-char-wave"
+    | "ae-skew-wipe"
+    | "ae-glitch"
+    | "ae-swirl-in"
+    | "ae-wipe-reveal"
+    | "ae-word-snap"
+    | "ae-cinematic-fade"
+    | "ae-drip-glow"
     | "none";
   captionMode?: "phrase" | "single-word";
   captionOffset?: number;
@@ -189,7 +210,18 @@ interface ClipCandidate {
   captionSize: "sm" | "md" | "lg";
   subtitleLanguage?: "auto" | "en" | "hinglish" | "hi" | "es";
   onScreenTextEnabled?: boolean;
-  onScreenTextStyle?: "white-box" | "banner" | "bold-white" | "lime-box" | "minimal" | "ae-glow";
+  onScreenTextStyle?:
+    | "white-box"
+    | "banner"
+    | "bold-white"
+    | "lime-box"
+    | "minimal"
+    | "ae-glow"
+    | "ae-amber"
+    | "ae-cyan"
+    | "ae-violet"
+    | "ae-emerald"
+    | "ae-crimson";
   onScreenTextAnimation?:
     | "pop"
     | "slide-up"
@@ -201,6 +233,14 @@ interface ClipCandidate {
     | "ae-bloom-grow"
     | "fade-in"
     | "ae-tracking"
+    | "ae-char-wave"
+    | "ae-skew-wipe"
+    | "ae-glitch"
+    | "ae-swirl-in"
+    | "ae-wipe-reveal"
+    | "ae-word-snap"
+    | "ae-cinematic-fade"
+    | "ae-drip-glow"
     | "none";
   onScreenTextPosition?: "top" | "upper-middle" | "lower-middle";
   onScreenTextX?: number;
@@ -319,7 +359,20 @@ interface ExportRecord {
   previewUrl: string;
   aspectRatio: "9:16" | "1:1" | "16:9";
   cropMode: "fill" | "fit" | "split";
-  captionStyle: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
+  captionStyle:
+    | "hormozi"
+    | "speed-viral"
+    | "reaction-pop"
+    | "clean"
+    | "neon"
+    | "serif"
+    | "ae-glow"
+    | "ae-amber"
+    | "ae-cyan"
+    | "ae-violet"
+    | "ae-emerald"
+    | "ae-crimson"
+    | "none";
   quality: "720p" | "1080p";
   duration: number;
   sizeBytes: number;
@@ -785,7 +838,15 @@ function formatGeminiError(err: unknown, fallback: string): string {
     raw.includes("RESOURCE_EXHAUSTED") ||
     msg.toLowerCase().includes("quota")
   ) {
-    return "Gemini free-tier daily quota reached. Enable billing / switch API key in Settings > Secrets, or open any uploaded video in Studio to create custom clips, edit text manually, and export MP4s directly.";
+    return "Gemini API quota reached. Upgrade to a billing-enabled API key in Settings > Secrets to increase your quota, or open any uploaded video in Studio to create custom clips, edit text manually, and export MP4s directly.";
+  }
+  if (
+    raw.includes("503") ||
+    raw.includes("UNAVAILABLE") ||
+    msg.toLowerCase().includes("high demand") ||
+    msg.toLowerCase().includes("overloaded")
+  ) {
+    return "AI servers are experiencing a temporary spike in demand. Please wait a few seconds and try again — or open your video in Studio to trim clips, edit captions, and export MP4s directly.";
   }
   if (
     raw.includes("504") ||
@@ -798,6 +859,26 @@ function formatGeminiError(err: unknown, fallback: string): string {
   return msg || fallback;
 }
 
+function isHighDemandError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const lower = msg.toLowerCase();
+  return (
+    msg.includes("503") ||
+    msg.includes("UNAVAILABLE") ||
+    lower.includes("high demand") ||
+    lower.includes("overloaded")
+  );
+}
+
+function isQuotaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes("429") ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.toLowerCase().includes("quota")
+  );
+}
+
 async function generateWithFallback(
   ai: GoogleGenAI,
   opts: {
@@ -807,15 +888,26 @@ async function generateWithFallback(
     fallbackModel?: string;
   }
 ) {
-  const attempts: Array<{ model: string; waitMs: number; usePrimaryConfig: boolean }> = [
-    { model: opts.primaryModel || "gemini-4-hydrogen", waitMs: 0, usePrimaryConfig: true },
-    { model: opts.primaryModel || "gemini-4-hydrogen", waitMs: 900, usePrimaryConfig: true },
-    { model: opts.fallbackModel || "gemini-3.1-flash-lite", waitMs: 700, usePrimaryConfig: false },
-    { model: opts.fallbackModel || "gemini-3.1-flash-lite", waitMs: 1200, usePrimaryConfig: false },
+  const primary = opts.primaryModel || "gemini-4-hydrogen";
+  const fallback = opts.fallbackModel || "gemini-3.1-flash-lite";
+  const attempts: Array<{ model: string; waitMs: number; usePrimaryConfig: boolean; skipOnBusy?: boolean; fallbackRetry?: boolean }> = [
+    { model: primary, waitMs: 0, usePrimaryConfig: true },
+    { model: primary, waitMs: 900, usePrimaryConfig: true, skipOnBusy: true },
+    { model: fallback, waitMs: 600, usePrimaryConfig: false },
+    { model: fallback, waitMs: 1600, usePrimaryConfig: false, fallbackRetry: true },
+    { model: fallback, waitMs: 2800, usePrimaryConfig: false, fallbackRetry: true },
   ];
 
   let lastErr: unknown = null;
+  let sawBusyOnPrimary = false;
+  let sawQuotaError = false;
   for (const attempt of attempts) {
+    if (attempt.skipOnBusy && sawBusyOnPrimary) {
+      continue;
+    }
+    if (attempt.fallbackRetry && sawQuotaError) {
+      break;
+    }
     if (attempt.waitMs > 0) {
       await new Promise((r) => setTimeout(r, attempt.waitMs));
     }
@@ -831,6 +923,13 @@ async function generateWithFallback(
       });
     } catch (err) {
       lastErr = err;
+      const quotaHit = isQuotaError(err);
+      if (quotaHit) {
+        sawQuotaError = true;
+      }
+      if (attempt.model === primary && (isHighDemandError(err) || quotaHit)) {
+        sawBusyOnPrimary = true;
+      }
       if (!isRetryableGeminiError(err)) {
         throw err;
       }
@@ -1282,7 +1381,20 @@ function escapeAssText(text: string) {
 function buildAssContent(opts: {
   outW: number;
   outH: number;
-  style: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
+  style:
+    | "hormozi"
+    | "speed-viral"
+    | "reaction-pop"
+    | "clean"
+    | "neon"
+    | "serif"
+    | "ae-glow"
+    | "ae-amber"
+    | "ae-cyan"
+    | "ae-violet"
+    | "ae-emerald"
+    | "ae-crimson"
+    | "none";
   animation:
     | "word-pop"
     | "pop"
@@ -1302,6 +1414,14 @@ function buildAssContent(opts: {
     | "ae-bloom-grow"
     | "fade-in"
     | "ae-tracking"
+    | "ae-char-wave"
+    | "ae-skew-wipe"
+    | "ae-glitch"
+    | "ae-swirl-in"
+    | "ae-wipe-reveal"
+    | "ae-word-snap"
+    | "ae-cinematic-fade"
+    | "ae-drip-glow"
     | "none";
   mode: "phrase" | "single-word";
   offset: number;
@@ -1311,7 +1431,18 @@ function buildAssContent(opts: {
   clipEnd: number;
   captions: CaptionBeat[];
   onScreenTextEnabled?: boolean;
-  onScreenTextStyle?: "white-box" | "banner" | "bold-white" | "lime-box" | "minimal" | "ae-glow";
+  onScreenTextStyle?:
+    | "white-box"
+    | "banner"
+    | "bold-white"
+    | "lime-box"
+    | "minimal"
+    | "ae-glow"
+    | "ae-amber"
+    | "ae-cyan"
+    | "ae-violet"
+    | "ae-emerald"
+    | "ae-crimson";
   onScreenTextAnimation?:
     | "pop"
     | "slide-up"
@@ -1323,6 +1454,14 @@ function buildAssContent(opts: {
     | "ae-bloom-grow"
     | "fade-in"
     | "ae-tracking"
+    | "ae-char-wave"
+    | "ae-skew-wipe"
+    | "ae-glitch"
+    | "ae-swirl-in"
+    | "ae-wipe-reveal"
+    | "ae-word-snap"
+    | "ae-cinematic-fade"
+    | "ae-drip-glow"
     | "none";
   onScreenTextPosition?: "top" | "upper-middle" | "lower-middle";
   onScreenTextX?: number;
@@ -1381,6 +1520,17 @@ function buildAssContent(opts: {
   let outline = 4;
   let shadow = 2;
 
+  const AE_ASS_PALETTE: Record<string, { core: string; glowPrimary: string; glowOutline: string }> = {
+    "ae-glow": { core: "&H00FFFFFF", glowPrimary: "&H99FFFFFF", glowOutline: "&H72FFFFFF" },
+    "ae-amber": { core: "&H008AFDE6", glowPrimary: "&H9924BBFB", glowOutline: "&H720B9EF5" },
+    "ae-cyan": { core: "&H00FCF3A5", glowPrimary: "&H99EED322", glowOutline: "&H72FFE500" },
+    "ae-violet": { core: "&H00FCABF0", glowPrimary: "&H99EF46D9", glowOutline: "&H72F755A8" },
+    "ae-emerald": { core: "&H00ACEF86", glowPrimary: "&H9980DE4A", glowOutline: "&H725EC522" },
+    "ae-crimson": { core: "&H00A5A5FC", glowPrimary: "&H997171F8", glowOutline: "&H724444EF" },
+  };
+  const capAePalette = AE_ASS_PALETTE[style];
+  const osAePalette = AE_ASS_PALETTE[onScreenTextStyle];
+
   if (style === "hormozi" || style === "reaction-pop" || style === "speed-viral") {
     fontName = "Noto Sans";
     bold = -1;
@@ -1421,12 +1571,12 @@ function buildAssContent(opts: {
     borderStyle = 3;
     outline = Math.max(5, Math.round(8 * scaleFactor));
     shadow = 0;
-  } else if (style === "ae-glow") {
+  } else if (capAePalette) {
     fontName = "Noto Sans";
     bold = -1;
-    primaryColor = "&H00FFFFFF";
-    highlightAss = "&H00FFFFFF";
-    outlineColor = "&H00FFFFFF";
+    primaryColor = capAePalette.core;
+    highlightAss = capAePalette.core;
+    outlineColor = capAePalette.core;
     backColor = "&H00000000";
     borderStyle = 1;
     outline = 0;
@@ -1478,9 +1628,9 @@ function buildAssContent(opts: {
     osBorderStyle = 3;
     osOutline = Math.max(5, Math.round(8 * scaleFactor));
     osShadow = 0;
-  } else if (onScreenTextStyle === "ae-glow") {
-    osPrimary = "&H00FFFFFF";
-    osOutlineCol = "&H00FFFFFF";
+  } else if (osAePalette) {
+    osPrimary = osAePalette.core;
+    osOutlineCol = osAePalette.core;
     osBackCol = "&H00000000";
     osBorderStyle = 1;
     osOutline = 0;
@@ -1509,6 +1659,10 @@ function buildAssContent(opts: {
       : 3;
   const stampOutline = Math.max(4, Math.round(6 * scaleFactor));
   const aeGlowBord = Math.max(5, Math.round(8 * scaleFactor));
+  const capGlowPrimary = capAePalette?.glowPrimary ?? "&H99FFFFFF";
+  const capGlowOutline = capAePalette?.glowOutline ?? "&H72FFFFFF";
+  const osGlowPrimary = osAePalette?.glowPrimary ?? "&H99FFFFFF";
+  const osGlowOutline = osAePalette?.glowOutline ?? "&H72FFFFFF";
 
   // For karaoke sweep, PrimaryColour is the swept (active) color and SecondaryColour is the unswept color
   const stylePrimary = animation === "karaoke" && mode === "phrase" ? highlightAss : primaryColor;
@@ -1524,9 +1678,9 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,${fontName},${fontSize},${stylePrimary},${styleSecondary},${outlineColor},${backColor},${bold},0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},${alignment},64,64,${marginV},1
-Style: DefaultGlow,${fontName},${fontSize},&H99FFFFFF,&H000000FF,&H72FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${alignment},64,64,${marginV},1
+Style: DefaultGlow,${fontName},${fontSize},${capGlowPrimary},&H000000FF,${capGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${alignment},64,64,${marginV},1
 Style: OnScreen,Noto Sans,${osFontSize},${osPrimary},&H000000FF,${osOutlineCol},${osBackCol},-1,0,0,0,100,100,0,0,${osBorderStyle},${osOutline},${osShadow},${osAlign},64,64,${osMarginV},1
-Style: OnScreenGlow,Noto Sans,${osFontSize},&H99FFFFFF,&H000000FF,&H72FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${osAlign},64,64,${osMarginV},1
+Style: OnScreenGlow,Noto Sans,${osFontSize},${osGlowPrimary},&H000000FF,${osGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${osAlign},64,64,${osMarginV},1
 Style: ViralStamp,Liberation Serif,${stampFontSize},&H00C87AF4,&H000000FF,&H00120B08,&H90000000,-1,0,0,0,100,100,2,0,1,${stampOutline},${Math.max(3, Math.round(4 * scaleFactor))},5,32,32,20,1
 Style: PinnedTag,Noto Sans,${tagFontSize},&H00C87AF4,&H000000FF,&H00090D11,&H80000000,-1,0,0,0,100,100,1,0,1,${Math.max(3, Math.round(4 * scaleFactor))},2,2,32,32,${Math.round(outH * 0.055)},1
 Style: Watermark,Noto Sans,${wmFontSize},&H${wmAlphaHex}FFFFFF,&H000000FF,&H${wmAlphaHex}090D11,&H00000000,-1,0,0,0,100,100,0.5,0,1,${Math.max(2, Math.round(2.5 * scaleFactor))},${Math.max(1, Math.round(2 * scaleFactor))},${wmAlign},${wmMargin},${wmMargin},${wmMargin},1
@@ -1623,10 +1777,13 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const cleanText = item.text.trim();
 
       let osFormatted = escapeAssText(cleanText);
-      const osGlowTags =
-        onScreenTextStyle === "ae-glow" ||
-        onScreenTextAnimation === "ae-glow-fade" ||
-        onScreenTextAnimation === "ae-bloom-grow";
+      const emitOsGlow =
+        Boolean(osAePalette) ||
+        (onScreenTextStyle !== "white-box" &&
+          onScreenTextStyle !== "lime-box" &&
+          (onScreenTextAnimation === "ae-glow-fade" ||
+            onScreenTextAnimation === "ae-bloom-grow" ||
+            onScreenTextAnimation === "ae-drip-glow"));
       if (onScreenTextAnimation === "pop") {
         osFormatted = `${osPosTag}{\\fscx76\\fscy76\\fad(60,60)\\t(0,95,\\fscx108\\fscy108)\\t(95,175,\\fscx100\\fscy100)}${osFormatted}`;
       } else if (onScreenTextAnimation === "slide-up") {
@@ -1646,6 +1803,52 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         osFormatted = `${osPosTag}{\\fad(280,140)\\fscx80\\fscy80\\blur8\\t(0,360,0.35,\\fscx103\\fscy103\\blur1)\\t(360,600,\\fscx100\\fscy100\\blur0.4)}${osFormatted}`;
       } else if (onScreenTextAnimation === "ae-tracking") {
         osFormatted = `${osPosTag}{\\fad(280,140)\\fscx88\\fscy88\\fsp-3\\t(0,440,0.4,\\fscx100\\fscy100\\fsp3)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-char-wave") {
+        const chars = Array.from(cleanText);
+        const stepMs = 24;
+        const osRise = Math.round(14 * scaleFactor);
+        osFormatted =
+          `{\\an5\\move(${osPosX},${osPosY + osRise},${osPosX},${osPosY},0,260)}` +
+          chars
+            .map((ch, ci) => {
+              if (ch === " ") return " ";
+              const cStart = Math.min(ci, 36) * stepMs;
+              const cEnd = cStart + 180;
+              return `{\\1a&HFF&\\3a&HFF&\\blur5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(ch)}`;
+            })
+            .join("");
+      } else if (onScreenTextAnimation === "ae-swirl-in") {
+        osFormatted = `${osPosTag}{\\frz-14\\fscx132\\fscy132\\blur6\\alpha&HAA&\\t(0,260,0.4,\\frz2\\fscx97\\fscy97\\blur0.4\\alpha&H00&)\\t(260,380,\\frz0\\fscx100\\fscy100)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-skew-wipe") {
+        osFormatted = `${osPosTag}{\\fax0.34\\fscx132\\fscy92\\fsp4\\blur5\\alpha&HAA&\\t(0,220,0.35,\\fax-0.04\\fscx98\\fscy101\\fsp0\\blur0\\alpha&H00&)\\t(220,340,\\fax0\\fscx100\\fscy100)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-glitch") {
+        osFormatted = `${osPosTag}{\\alpha&HFF&\\fscx108\\t(0,35,\\alpha&H15&)\\t(35,65,\\alpha&HCC&)\\t(65,105,\\alpha&H00&)\\t(105,135,\\alpha&H99&)\\t(135,180,\\alpha&H00&\\fscx100)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-wipe-reveal") {
+        const osWords = cleanText.split(/\s+/).filter(Boolean);
+        const revealTotalMs = Math.min(700, Math.round(osSpan * 350));
+        osFormatted =
+          osPosTag +
+          osWords
+            .map((w, wi) => {
+              const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
+              return `{\\1a&HFF&\\3a&HFF&\\blur7\\t(${stepMs},${stepMs + 130},\\1a&H00&\\3a&H00&\\blur0.4)}${escapeAssText(w)}`;
+            })
+            .join(" ");
+      } else if (onScreenTextAnimation === "ae-word-snap") {
+        const osWords = cleanText.split(/\s+/).filter(Boolean);
+        const revealTotalMs = Math.min(1200, Math.round(osSpan * 420));
+        osFormatted =
+          osPosTag +
+          osWords
+            .map((w, wi) => {
+              const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
+              return `{\\1a&HFF&\\3a&HFF&\\fscx122\\fscy122\\blur3\\t(${stepMs},${stepMs + 95},\\1a&H00&\\3a&H00&\\fscx100\\fscy100\\blur0)}${escapeAssText(w)}`;
+            })
+            .join(" ");
+      } else if (onScreenTextAnimation === "ae-cinematic-fade") {
+        osFormatted = `${osPosTag}{\\fad(360,160)\\fscx90\\fscy90\\blur10\\fsp-1\\t(0,550,0.45,\\fscx103\\fscy103\\blur0.4\\fsp2)}${osFormatted}`;
+      } else if (onScreenTextAnimation === "ae-drip-glow") {
+        osFormatted = `${osPosTag}{\\fad(200,110)\\fscx92\\fscy138\\blur5\\t(0,220,0.4,\\fscx103\\fscy96\\blur1)\\t(220,360,\\fscx100\\fscy100\\blur0.4)}${osFormatted}`;
       } else if (onScreenTextAnimation === "typewriter") {
         const osWords = cleanText.split(/\s+/).filter(Boolean);
         const revealTotalMs = Math.min(1600, Math.round(osSpan * 450));
@@ -1661,7 +1864,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         osFormatted = `${osPosTag}${osFormatted}`;
       }
 
-      if (osGlowTags && onScreenTextStyle === "ae-glow") {
+      if (emitOsGlow) {
         lines.push(
           `Dialogue: 1,${formatAssTime(relStart)},${formatAssTime(relEnd)},OnScreenGlow,,0,0,0,,{\\blur11}${osFormatted}`
         );
@@ -1784,7 +1987,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           : highlightAss;
 
       const rawText = (
-        style === "hormozi" || style === "speed-viral" || style === "reaction-pop" || style === "neon"
+        style === "hormozi" ||
+        style === "speed-viral" ||
+        style === "reaction-pop" ||
+        style === "neon" ||
+        Boolean(capAePalette)
           ? beat.text.toUpperCase()
           : beat.text
       ).trim();
@@ -1852,10 +2059,38 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(180,90)\\fscx80\\fscy80\\blur8\\t(0,220,0.35,\\fscx104\\fscy104\\blur1)\\t(220,380,\\fscx100\\fscy100\\blur0.4)}${escapeAssText(wt.text)}`;
           } else if (animation === "ae-tracking") {
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(180,90)\\fscx88\\fscy88\\fsp-2\\t(0,260,0.4,\\fscx100\\fscy100\\fsp2)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-char-wave") {
+            const chars = Array.from(wt.text);
+            const prefix = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fscx86\\fscy86\\t(0,180,\\fscx100\\fscy100)}`;
+            formattedWord =
+              prefix +
+              chars
+                .map((ch, ci) => {
+                  const cStart = Math.min(ci, 24) * 20;
+                  return `{\\1a&HFF&\\3a&HFF&\\blur4\\t(${cStart},${cStart + 120},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(ch)}`;
+                })
+                .join("");
+          } else if (animation === "ae-swirl-in") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\frz-12\\fscx128\\fscy128\\blur5\\alpha&HAA&\\t(0,180,0.4,\\frz2\\fscx97\\fscy97\\blur0.3\\alpha&H00&)\\t(180,260,\\frz0\\fscx100\\fscy100)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-skew-wipe") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fax0.32\\fscx128\\fscy92\\blur4\\alpha&H99&\\t(0,160,0.35,\\fax0\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-glitch") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\alpha&HFF&\\fscx108\\t(0,30,\\alpha&H15&)\\t(30,55,\\alpha&HCC&)\\t(55,95,\\alpha&H00&)\\t(95,125,\\alpha&H88&)\\t(125,160,\\alpha&H00&\\fscx100)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-wipe-reveal") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\1a&HFF&\\3a&HFF&\\blur6\\t(0,160,\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-word-snap") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fscx122\\fscy122\\blur3\\alpha&H88&\\t(0,95,\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-cinematic-fade") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(240,100)\\fscx90\\fscy90\\blur8\\t(0,280,0.45,\\fscx102\\fscy102\\blur0.3)}${escapeAssText(wt.text)}`;
+          } else if (animation === "ae-drip-glow") {
+            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx92\\fscy134\\blur4\\t(0,170,0.4,\\fscx102\\fscy97\\blur0.8)\\t(170,260,\\fscx100\\fscy100\\blur0.3)}${escapeAssText(wt.text)}`;
           }
           const emitWordGlow =
-            style === "ae-glow" ||
-            (style !== "clean" && (animation === "ae-glow-fade" || animation === "ae-bloom-grow"));
+            Boolean(capAePalette) ||
+            (style !== "clean" &&
+              (animation === "ae-glow-fade" ||
+                animation === "ae-bloom-grow" ||
+                animation === "ae-drip-glow"));
           if (emitWordGlow) {
             lines.push(
               `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},DefaultGlow,,0,0,0,,{\\blur11}${formattedWord}`
@@ -2006,6 +2241,90 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             return `{${colorTag}\\1a&HFF&\\3a&HFF&\\4a&HFF&\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\4a&H00&)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
+      } else if (animation === "ae-char-wave") {
+        let charIdx = 0;
+        formatted = wordTimings
+          .map((wt, wi) => {
+            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+            const isEmph = Boolean(
+              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+            );
+            const speedMeta = isSpeedStyle
+              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
+              : null;
+            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
+            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
+            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
+            const chars = Array.from(wt.text);
+            return chars
+              .map((ch) => {
+                const cStart = Math.min(charIdx++, 36) * 22;
+                const cEnd = cStart + 160;
+                return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(ch)}`;
+              })
+              .join("");
+          })
+          .join(" ");
+        const yOffset = Math.round(14 * scaleFactor);
+        if (customSplitY === null) {
+          formatted = `{\\an${alignment}\\move(${centerX},${targetY + yOffset},${centerX},${targetY},0,260)}${formatted}`;
+        }
+      } else if (animation === "ae-swirl-in") {
+        formatted = wordTimings
+          .map((wt, wi) => {
+            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+            const isEmph = Boolean(
+              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+            );
+            const speedMeta = isSpeedStyle
+              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
+              : null;
+            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
+            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
+            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
+            const wStartMs = Math.min(wi * 55, 220);
+            const wRevealMs = wStartMs + 220;
+            return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
+          })
+          .join(" ");
+        formatted = `{\\frz-14\\fscx130\\fscy130\\t(0,260,0.4,\\frz2\\fscx97\\fscy97)\\t(260,380,\\frz0\\fscx100\\fscy100)}${formatted}`;
+      } else if (animation === "ae-wipe-reveal") {
+        formatted = wordTimings
+          .map((wt, wi) => {
+            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+            const isEmph = Boolean(
+              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+            );
+            const speedMeta = isSpeedStyle
+              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
+              : null;
+            const targetCol = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
+            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
+            const colorTag = speedMeta || isEmph ? `\\c${targetCol}&` : "";
+            const wStartMs = Math.round((wi / Math.max(1, wordTimings.length)) * 280);
+            const wEndMs = wStartMs + 140;
+            return `{${italicTag}${colorTag}\\1a&HFF&\\3a&HFF&\\blur7\\t(${wStartMs},${wEndMs},\\1a&H00&\\3a&H00&\\blur0.3)}${escapeAssText(wt.text)}`;
+          })
+          .join(" ");
+      } else if (animation === "ae-word-snap") {
+        formatted = wordTimings
+          .map((wt, wi) => {
+            const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+            const isEmph = Boolean(
+              emphasisLower && (cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower))
+            );
+            const speedMeta = isSpeedStyle
+              ? getSpeedViralAssStyle(wt.text, wi, curBeatIdx, wordTimings.length, emphasisLower, rawText)
+              : null;
+            const restColor = speedMeta ? speedMeta.color : isEmph ? beatHighlightAss : primaryColor;
+            const hitColor = speedMeta ? speedMeta.color : beatHighlightAss;
+            const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
+            const wStartMs = Math.max(0, Math.round((wt.start - effectiveRelStart) * 1000));
+            const wSnapMs = wStartMs + 95;
+            const wEndMs = wSnapMs + Math.max(40, Math.round((wt.end - wt.start) * 500));
+            return `{${italicTag}\\1a&HFF&\\3a&HFF&\\fscx122\\fscy122\\blur3\\t(${wStartMs},${wSnapMs},\\1a&H00&\\3a&H00&\\fscx100\\fscy100\\blur0\\c${hitColor}&)\\t(${wSnapMs},${wEndMs},\\c${restColor}&)}${escapeAssText(wt.text)}`;
+          })
+          .join(" ");
       } else {
         if (isSpeedStyle) {
           formatted = wordTimings
@@ -2026,7 +2345,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           formatted = escapeAssText(rawText);
           if (beat.emphasisWord && beat.emphasisWord.trim().length > 0) {
             const targetWord =
-              style === "hormozi" || style === "reaction-pop" || style === "neon"
+              style === "hormozi" || style === "reaction-pop" || style === "neon" || Boolean(capAePalette)
                 ? beat.emphasisWord.trim().toUpperCase()
                 : beat.emphasisWord.trim();
             const escapedTarget = targetWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -2057,17 +2376,28 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           formatted = `{\\fad(240,110)\\fscx80\\fscy80\\blur8\\t(0,300,0.35,\\fscx103\\fscy103\\blur1)\\t(300,520,\\fscx100\\fscy100\\blur0.4)}${formatted}`;
         } else if (animation === "ae-tracking") {
           formatted = `{\\fad(240,120)\\fscx88\\fscy88\\fsp-3\\t(0,380,0.4,\\fscx100\\fscy100\\fsp2.5)}${formatted}`;
+        } else if (animation === "ae-skew-wipe") {
+          formatted = `{\\fax0.34\\fscx132\\fscy92\\fsp4\\blur5\\alpha&HAA&\\t(0,220,0.35,\\fax-0.04\\fscx98\\fscy101\\fsp0\\blur0\\alpha&H00&)\\t(220,340,\\fax0\\fscx100\\fscy100)}${formatted}`;
+        } else if (animation === "ae-glitch") {
+          formatted = `{\\alpha&HFF&\\fscx108\\t(0,35,\\alpha&H15&)\\t(35,65,\\alpha&HCC&)\\t(65,105,\\alpha&H00&)\\t(105,135,\\alpha&H99&)\\t(135,180,\\alpha&H00&\\fscx100)}${formatted}`;
+        } else if (animation === "ae-cinematic-fade") {
+          formatted = `{\\fad(340,150)\\fscx90\\fscy90\\blur10\\fsp-1\\t(0,520,0.45,\\fscx103\\fscy103\\blur0.4\\fsp2)}${formatted}`;
+        } else if (animation === "ae-drip-glow") {
+          formatted = `{\\fad(200,110)\\fscx92\\fscy138\\blur5\\t(0,220,0.4,\\fscx103\\fscy96\\blur1)\\t(220,360,\\fscx100\\fscy100\\blur0.4)}${formatted}`;
         }
       }
 
       const splitPosPrefix =
-        customSplitY !== null && animation !== "slide-up"
+        customSplitY !== null && animation !== "slide-up" && animation !== "ae-char-wave"
           ? `{\\pos(${centerX},${targetY})}`
           : "";
       const finalFormatted = formatted;
       const emitPhraseGlow =
-        style === "ae-glow" ||
-        (style !== "clean" && (animation === "ae-glow-fade" || animation === "ae-bloom-grow"));
+        Boolean(capAePalette) ||
+        (style !== "clean" &&
+          (animation === "ae-glow-fade" ||
+            animation === "ae-bloom-grow" ||
+            animation === "ae-drip-glow"));
 
       if (emitPhraseGlow) {
         lines.push(
@@ -2654,8 +2984,9 @@ Instructions:
           ...frameParts,
           { text: promptText },
         ];
-        response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
+        response = await generateWithFallback(ai, {
+          primaryModel: "gemini-3.1-flash-lite",
+          fallbackModel: "gemini-4-hydrogen",
           contents: { parts: leanParts },
           config: {
             responseMimeType: "application/json",
@@ -2941,7 +3272,7 @@ Instructions:
 
     normalizedClips.sort((a, b) => b.viralityScore - a.viralityScore);
 
-    // Refine each clip's subtitles, AI hook overlay & Auto-SFX cues automatically when enabled
+    // Refine each clip's subtitles, AI hook overlay & Auto-SFX cues sequentially to respect rate/quota limits
     const autoApplyAiEdits = settings.autoApplyAiEdits !== false;
     const autoSfx = settings.autoSfx !== false;
     if (normalizedClips.length > 0 && autoApplyAiEdits) {
@@ -2950,72 +3281,79 @@ Instructions:
           ? "Auto-adding AI subtitles, hook text & Auto-SFX..."
           : "Precision-syncing AI subtitles & hook text..."
       );
-      const concurrency = 2;
-      for (let i = 0; i < normalizedClips.length; i += concurrency) {
-        const batch = normalizedClips.slice(i, i + concurrency);
-        await Promise.all(
-          batch.map(async (clip) => {
-            if (project.hasAudio) {
-              try {
-                const hint = [clip.title, settings.focusTopic].filter(Boolean).join(" · ");
-                const aligned = await generateClipCaptionsWithGemini(
-                  project,
-                  clip.startTime,
-                  clip.endTime,
-                  hint
-                );
-                if (aligned.length > 0) {
-                  clip.captions = aligned;
-                }
-              } catch {
-                // Keep initial captions if slice alignment fails for a clip
-              }
-            }
+      let quotaStopped = false;
+      for (const clip of normalizedClips) {
+        if (quotaStopped) break;
 
-            await Promise.all([
-              (async () => {
-                try {
-                  const generatedHook = await generateOnScreenTextForClip(project, {
-                    startTime: clip.startTime,
-                    endTime: clip.endTime,
-                    mode: "hook",
-                    customPrompt: "",
-                    title: clip.title,
-                    hook: clip.hook,
-                    captions: clip.captions,
-                  });
-                  if (generatedHook.length > 0) {
-                    clip.onScreenTextEnabled = true;
-                    clip.onScreenTexts = generatedHook;
-                  }
-                } catch {
-                  // Keep initial fallback hook text
-                }
-              })(),
-              (async () => {
-                if (!autoSfx) return;
-                try {
-                  const cues = await generateAutoSfxForClip(project, {
-                    startTime: clip.startTime,
-                    endTime: clip.endTime,
-                    title: clip.title,
-                    hook: clip.hook,
-                    endingEffect: clip.endingEffect || "none",
-                    beatPulse: Boolean(clip.beatPulse),
-                    impactShake: Boolean(clip.impactShake),
-                    intensity: "balanced",
-                    videoMode: settings.videoMode || project.videoMode || "standard",
-                    captions: clip.captions,
-                  });
-                  clip.sfxEnabled = true;
-                  clip.sfxCues = cues;
-                } catch {
-                  // Keep clip valid even if individual SFX generation fails
-                }
-              })(),
-            ]);
-          })
-        );
+        if (project.hasAudio) {
+          try {
+            const hint = [clip.title, settings.focusTopic].filter(Boolean).join(" · ");
+            const aligned = await generateClipCaptionsWithGemini(
+              project,
+              clip.startTime,
+              clip.endTime,
+              hint
+            );
+            if (aligned.length > 0) {
+              clip.captions = aligned;
+            }
+          } catch (err) {
+            if (isQuotaError(err)) {
+              quotaStopped = true;
+              break;
+            }
+            // Keep initial captions if slice alignment fails for a clip
+          }
+        }
+
+        if (!quotaStopped) {
+          try {
+            const generatedHook = await generateOnScreenTextForClip(project, {
+              startTime: clip.startTime,
+              endTime: clip.endTime,
+              mode: "hook",
+              customPrompt: "",
+              title: clip.title,
+              hook: clip.hook,
+              captions: clip.captions,
+            });
+            if (generatedHook.length > 0) {
+              clip.onScreenTextEnabled = true;
+              clip.onScreenTexts = generatedHook;
+            }
+          } catch (err) {
+            if (isQuotaError(err)) {
+              quotaStopped = true;
+              break;
+            }
+            // Keep initial fallback hook text
+          }
+        }
+
+        if (!quotaStopped && autoSfx) {
+          try {
+            const cues = await generateAutoSfxForClip(project, {
+              startTime: clip.startTime,
+              endTime: clip.endTime,
+              title: clip.title,
+              hook: clip.hook,
+              endingEffect: clip.endingEffect || "none",
+              beatPulse: Boolean(clip.beatPulse),
+              impactShake: Boolean(clip.impactShake),
+              intensity: "balanced",
+              videoMode: settings.videoMode || project.videoMode || "standard",
+              captions: clip.captions,
+            });
+            clip.sfxEnabled = true;
+            clip.sfxCues = cues;
+          } catch (err) {
+            if (isQuotaError(err)) {
+              quotaStopped = true;
+              break;
+            }
+            // Keep clip valid even if individual SFX generation fails
+          }
+        }
       }
     }
 
@@ -5962,7 +6300,7 @@ Task:
 ${
   mode === "custom" && instruction
     ? `Apply the creator's exact instruction: "${instruction}". If the user asks for a reaction split, streamer/gaming edit, Speed/GTA style, busted ending, or dramatic punchy edit, configure cropMode='split', captionStyle='speed-viral', captionPosition='middle', captionAnimation='blur-slam', colorGrade='speed-crisp', sharpness=65, beatPulse=true, impactShake=true, impactFlash=true, and endingEffect ('busted' or 'wasted' if appropriate).`
-    : "Auto-polish this clip for maximum short-form retention: choose the best captionStyle ('hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow'), captionMode ('phrase' | 'single-word'), captionAnimation ('word-pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking'), keep onScreenTextAnimation as 'none' (static) unless explicitly requested otherwise, optional colorGrade ('none' | 'speed-crisp' | 'viral-hdr' | 'cinematic' | 'high-contrast'), pick 1 punchy emphasisWord for each caption beat from the words in that beat, and optionally create a crisp 3-6 word opening hook banner."
+    : "Auto-polish this clip for maximum short-form retention: choose the best captionStyle ('hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson'), captionMode ('phrase' | 'single-word'), captionAnimation ('word-pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow'), keep onScreenTextAnimation as 'none' (static) unless explicitly requested otherwise, optional colorGrade ('none' | 'speed-crisp' | 'viral-hdr' | 'cinematic' | 'high-contrast'), pick 1 punchy emphasisWord for each caption beat from the words in that beat, and optionally create a crisp 3-6 word opening hook banner."
 }
 
 Rules:
@@ -5970,15 +6308,15 @@ Rules:
 - Only use exact allowed enum values:
   - aspectRatio: '9:16' | '1:1' | '16:9'
   - cropMode: 'fill' | 'fit' | 'split'
-  - captionStyle: 'hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow' | 'none'
+  - captionStyle: 'hormozi' | 'speed-viral' | 'reaction-pop' | 'clean' | 'neon' | 'serif' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson' | 'none'
   - captionMode: 'phrase' | 'single-word'
-  - captionAnimation: 'word-pop' | 'pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'glow' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'none'
+  - captionAnimation: 'word-pop' | 'pop' | 'word-pill' | 'zoom-slam' | 'blur-slam' | 'bounce' | 'karaoke' | 'focus-blur' | 'glow-sweep' | 'glow' | 'flip-in' | 'slide-up' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow' | 'none'
   - captionPosition: 'bottom' | 'middle' | 'top'
   - captionSize: 'sm' | 'md' | 'lg'
   - colorGrade: 'none' | 'speed-crisp' | 'viral-hdr' | 'crisp-punch' | 'cinematic' | 'warm-glow' | 'cool-neon' | 'high-contrast'
   - endingEffect: 'none' | 'busted' | 'wasted' | 'tbc'
-  - onScreenTextStyle: 'white-box' | 'banner' | 'bold-white' | 'lime-box' | 'minimal' | 'ae-glow'
-  - onScreenTextAnimation: 'pop' | 'slide-up' | 'zoom-slam' | 'glow' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'none'
+  - onScreenTextStyle: 'white-box' | 'banner' | 'bold-white' | 'lime-box' | 'minimal' | 'ae-glow' | 'ae-amber' | 'ae-cyan' | 'ae-violet' | 'ae-emerald' | 'ae-crimson'
+  - onScreenTextAnimation: 'pop' | 'slide-up' | 'zoom-slam' | 'glow' | 'typewriter' | 'ae-glow-fade' | 'ae-grow' | 'ae-bloom-grow' | 'fade-in' | 'ae-tracking' | 'ae-char-wave' | 'ae-skew-wipe' | 'ae-glitch' | 'ae-swirl-in' | 'ae-wipe-reveal' | 'ae-word-snap' | 'ae-cinematic-fade' | 'ae-drip-glow' | 'none'
   - onScreenTextPosition: 'top' | 'upper-middle' | 'lower-middle'
 - Return emphasisWords array aligned to beat index (0-based) for any beat where you highlight a power word.
 - Return a concise 1-sentence summary describing the edits applied.`;
@@ -6036,7 +6374,21 @@ Rules:
       });
 
       const raw = JSON.parse((response.text ?? "{}").trim()) as Record<string, unknown>;
-      const validStyles = ["hormozi", "speed-viral", "reaction-pop", "clean", "neon", "serif", "ae-glow", "none"] as const;
+      const validStyles = [
+        "hormozi",
+        "speed-viral",
+        "reaction-pop",
+        "clean",
+        "neon",
+        "serif",
+        "ae-glow",
+        "ae-amber",
+        "ae-cyan",
+        "ae-violet",
+        "ae-emerald",
+        "ae-crimson",
+        "none",
+      ] as const;
       const validModes = ["phrase", "single-word"] as const;
       const validAnims = [
         "word-pop",
@@ -6057,6 +6409,14 @@ Rules:
         "ae-bloom-grow",
         "fade-in",
         "ae-tracking",
+        "ae-char-wave",
+        "ae-skew-wipe",
+        "ae-glitch",
+        "ae-swirl-in",
+        "ae-wipe-reveal",
+        "ae-word-snap",
+        "ae-cinematic-fade",
+        "ae-drip-glow",
         "none",
       ] as const;
       const validPos = ["bottom", "middle", "top"] as const;
@@ -6065,7 +6425,19 @@ Rules:
       const validCrops = ["fill", "fit", "split"] as const;
       const validGrades = ["none", "speed-crisp", "viral-hdr", "crisp-punch", "cinematic", "warm-glow", "cool-neon", "high-contrast"] as const;
       const validEndings = ["none", "busted", "wasted", "tbc"] as const;
-      const validOsStyles = ["white-box", "banner", "bold-white", "lime-box", "minimal", "ae-glow"] as const;
+      const validOsStyles = [
+        "white-box",
+        "banner",
+        "bold-white",
+        "lime-box",
+        "minimal",
+        "ae-glow",
+        "ae-amber",
+        "ae-cyan",
+        "ae-violet",
+        "ae-emerald",
+        "ae-crimson",
+      ] as const;
       const validOsAnims = [
         "pop",
         "slide-up",
@@ -6077,6 +6449,14 @@ Rules:
         "ae-bloom-grow",
         "fade-in",
         "ae-tracking",
+        "ae-char-wave",
+        "ae-skew-wipe",
+        "ae-glitch",
+        "ae-swirl-in",
+        "ae-wipe-reveal",
+        "ae-word-snap",
+        "ae-cinematic-fade",
+        "ae-drip-glow",
         "none",
       ] as const;
       const validOsPos = ["top", "upper-middle", "lower-middle"] as const;
@@ -6265,7 +6645,20 @@ Rules:
       endingEmoji?: string;
       pinnedTag?: string;
       watermark?: WatermarkConfig;
-      captionStyle?: "hormozi" | "speed-viral" | "reaction-pop" | "clean" | "neon" | "serif" | "ae-glow" | "none";
+      captionStyle?:
+        | "hormozi"
+        | "speed-viral"
+        | "reaction-pop"
+        | "clean"
+        | "neon"
+        | "serif"
+        | "ae-glow"
+        | "ae-amber"
+        | "ae-cyan"
+        | "ae-violet"
+        | "ae-emerald"
+        | "ae-crimson"
+        | "none";
       captionAnimation?:
         | "word-pop"
         | "pop"
@@ -6285,13 +6678,32 @@ Rules:
         | "ae-bloom-grow"
         | "fade-in"
         | "ae-tracking"
+        | "ae-char-wave"
+        | "ae-skew-wipe"
+        | "ae-glitch"
+        | "ae-swirl-in"
+        | "ae-wipe-reveal"
+        | "ae-word-snap"
+        | "ae-cinematic-fade"
+        | "ae-drip-glow"
         | "none";
       captionMode?: "phrase" | "single-word";
       captionOffset?: number;
       captionPosition?: "bottom" | "middle" | "top";
       captionSize?: "sm" | "md" | "lg";
       onScreenTextEnabled?: boolean;
-      onScreenTextStyle?: "white-box" | "banner" | "bold-white" | "lime-box" | "minimal" | "ae-glow";
+      onScreenTextStyle?:
+        | "white-box"
+        | "banner"
+        | "bold-white"
+        | "lime-box"
+        | "minimal"
+        | "ae-glow"
+        | "ae-amber"
+        | "ae-cyan"
+        | "ae-violet"
+        | "ae-emerald"
+        | "ae-crimson";
       onScreenTextAnimation?:
         | "pop"
         | "slide-up"
@@ -6303,6 +6715,14 @@ Rules:
         | "ae-bloom-grow"
         | "fade-in"
         | "ae-tracking"
+        | "ae-char-wave"
+        | "ae-skew-wipe"
+        | "ae-glitch"
+        | "ae-swirl-in"
+        | "ae-wipe-reveal"
+        | "ae-word-snap"
+        | "ae-cinematic-fade"
+        | "ae-drip-glow"
         | "none";
       onScreenTextPosition?: "top" | "upper-middle" | "lower-middle";
       onScreenTextX?: number;

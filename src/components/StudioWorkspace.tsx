@@ -583,7 +583,12 @@ export function StudioWorkspace({
   ];
 
   const captionStyleChoices: Array<{ id: CaptionStyle; label: string }> = [
-    { id: 'ae-glow', label: 'AE Deep Glow' },
+    { id: 'ae-glow', label: 'AE White Glow' },
+    { id: 'ae-amber', label: 'AE Amber Glow' },
+    { id: 'ae-cyan', label: 'AE Ice Cyan' },
+    { id: 'ae-violet', label: 'AE Neon Violet' },
+    { id: 'ae-emerald', label: 'AE Matrix Green' },
+    { id: 'ae-crimson', label: 'AE Crimson Glow' },
     { id: 'speed-viral', label: 'Speed Multi-Color' },
     { id: 'hormozi', label: 'Hormozi Bold' },
     { id: 'reaction-pop', label: 'Reaction Pop' },
@@ -631,11 +636,19 @@ export function StudioWorkspace({
   };
 
   const captionAnimationChoices: Array<{ id: CaptionAnimation; label: string }> = [
+    { id: 'ae-char-wave', label: 'AE Char Wave' },
+    { id: 'ae-skew-wipe', label: 'AE Skew Wipe' },
+    { id: 'ae-glitch', label: 'AE Glitch' },
+    { id: 'ae-swirl-in', label: 'AE Swirl In' },
+    { id: 'ae-wipe-reveal', label: 'AE Wipe Glow' },
+    { id: 'ae-word-snap', label: 'AE Word Snap' },
+    { id: 'ae-cinematic-fade', label: 'AE Cinema Blur' },
+    { id: 'ae-drip-glow', label: 'AE Neon Melt' },
     { id: 'ae-glow-fade', label: 'AE Glow Fade' },
     { id: 'ae-grow', label: 'AE Smooth Grow' },
     { id: 'ae-bloom-grow', label: 'AE Bloom Grow' },
-    { id: 'fade-in', label: 'Fade In' },
     { id: 'ae-tracking', label: 'AE Tracking' },
+    { id: 'fade-in', label: 'Fade In' },
     { id: 'pop', label: 'Pop' },
     { id: 'glow', label: 'Glow' },
     { id: 'slide-up', label: 'Slide Up' },
@@ -654,11 +667,19 @@ export function StudioWorkspace({
 
   const onScreenAnimationChoices: Array<{ id: OnScreenTextAnimation; label: string }> = [
     { id: 'none', label: 'Static (Off)' },
+    { id: 'ae-char-wave', label: 'AE Char Wave' },
+    { id: 'ae-skew-wipe', label: 'AE Skew Wipe' },
+    { id: 'ae-glitch', label: 'AE Glitch' },
+    { id: 'ae-swirl-in', label: 'AE Swirl In' },
+    { id: 'ae-wipe-reveal', label: 'AE Wipe Glow' },
+    { id: 'ae-word-snap', label: 'AE Word Snap' },
+    { id: 'ae-cinematic-fade', label: 'AE Cinema Blur' },
+    { id: 'ae-drip-glow', label: 'AE Neon Melt' },
     { id: 'ae-glow-fade', label: 'AE Glow Fade' },
     { id: 'ae-grow', label: 'AE Smooth Grow' },
     { id: 'ae-bloom-grow', label: 'AE Bloom Grow' },
-    { id: 'fade-in', label: 'Fade In' },
     { id: 'ae-tracking', label: 'AE Tracking' },
+    { id: 'fade-in', label: 'Fade In' },
     { id: 'slide-up', label: 'Slide Up' },
     { id: 'pop', label: 'Pop' },
     { id: 'zoom-slam', label: 'Zoom Slam' },
@@ -4281,6 +4302,11 @@ export function StudioWorkspace({
                     {(
                       [
                         { id: 'ae-glow', label: 'AE White Glow' },
+                        { id: 'ae-amber', label: 'AE Amber Glow' },
+                        { id: 'ae-cyan', label: 'AE Ice Cyan' },
+                        { id: 'ae-violet', label: 'AE Neon Violet' },
+                        { id: 'ae-emerald', label: 'AE Matrix Green' },
+                        { id: 'ae-crimson', label: 'AE Crimson Glow' },
                         { id: 'white-box', label: 'White Label' },
                         { id: 'banner', label: 'Dark Banner' },
                         { id: 'bold-white', label: 'Bold White' },
