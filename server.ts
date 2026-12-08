@@ -4,49 +4,68 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { execFile } from "child_process";
-import { createRequire } from "module";
 import { promisify } from "util";
 import multer from "multer";
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 
-const execFileAsync = promisify(execFile);
-const require = createRequire(import.meta.url);
+import { createGunzip } from "zlib";
+import { pipeline } from "stream/promises";
+import { Readable } from "stream";
 
-function resolveStaticBinary(
-  pkgName: string,
-  selector: (mod: unknown) => string | undefined,
-  systemName: string
-): string {
+const execFileAsync = promisify(execFile);
+
+let FFMPEG_BIN = "ffmpeg";
+const FFPROBE_BIN = "ffprobe";
+const RUNTIME_BIN_DIR = "/tmp/klipcut/bin";
+
+async function canRunBinary(bin: string, args: string[] = ["-version"]): Promise<boolean> {
   try {
-    const mod = require(pkgName);
-    const binPath = selector(mod);
-    if (binPath && fs.existsSync(binPath)) {
-      try {
-        fs.chmodSync(binPath, 0o755);
-      } catch {
-        // Ignore chmod errors on read-only layers
-      }
-      return binPath;
-    }
+    await execFileAsync(bin, args, { timeout: 5000 });
+    return true;
   } catch {
-    // Fallback to system binary on PATH
+    return false;
   }
-  return systemName;
 }
 
-const FFMPEG_BIN = resolveStaticBinary(
-  "ffmpeg-static",
-  (mod) => (typeof mod === "string" ? mod : undefined),
-  "ffmpeg"
-);
-const FFPROBE_BIN = resolveStaticBinary(
-  "ffprobe-static",
-  (mod) =>
-    mod && typeof (mod as { path?: unknown }).path === "string"
-      ? (mod as { path: string }).path
-      : undefined,
-  "ffprobe"
-);
+async function ensureFfmpegBinary(): Promise<void> {
+  if (await canRunBinary("ffmpeg")) {
+    FFMPEG_BIN = "ffmpeg";
+    return;
+  }
+  const cachedPath = path.join(RUNTIME_BIN_DIR, "ffmpeg");
+  if (fs.existsSync(cachedPath)) {
+    try {
+      fs.chmodSync(cachedPath, 0o755);
+    } catch {
+      // ignore
+    }
+    if (await canRunBinary(cachedPath)) {
+      FFMPEG_BIN = cachedPath;
+      return;
+    }
+  }
+  const platform = process.platform;
+  const arch = process.arch;
+  const url = `https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/ffmpeg-${platform}-${arch}.gz`;
+  try {
+    fs.mkdirSync(RUNTIME_BIN_DIR, { recursive: true });
+    const res = await fetch(url);
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const tmpPath = `${cachedPath}.tmp_${crypto.randomBytes(4).toString("hex")}`;
+    await pipeline(
+      Readable.fromWeb(res.body as unknown as import("stream/web").ReadableStream),
+      createGunzip(),
+      fs.createWriteStream(tmpPath)
+    );
+    fs.chmodSync(tmpPath, 0o755);
+    fs.renameSync(tmpPath, cachedPath);
+    FFMPEG_BIN = cachedPath;
+  } catch (err) {
+    console.warn("Could not download static ffmpeg fallback:", err instanceof Error ? err.message : err);
+  }
+}
 
 const PORT = Number(process.env.PORT) || 3000;
 const WORK_ROOT = "/tmp/klipcut";
@@ -829,52 +848,102 @@ function even(n: number) {
   return rounded % 2 === 0 ? rounded : rounded + 1;
 }
 
+async function probeWithFfmpegStderr(filePath: string) {
+  let stderr = "";
+  try {
+    const res = await execFileAsync(FFMPEG_BIN, ["-hide_banner", "-i", filePath]);
+    stderr = res.stderr || "";
+  } catch (err) {
+    stderr = (err as { stderr?: string })?.stderr || "";
+  }
+  const inputMatch = stderr.match(/Input #0,\s*([^\n]+?),\s*from\s/i);
+  const formatName = (inputMatch?.[1] || "").toLowerCase();
+  const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+  const duration = durMatch
+    ? Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])
+    : 0;
+  const videoLineMatch = stderr.match(/Stream #\d+:\d+[^\n]*Video:\s*([^\n]+)/i);
+  const videoLine = videoLineMatch?.[1] || "";
+  const codecMatch = videoLine.match(/^([a-z0-9_]+)/i);
+  const codecName = (codecMatch?.[1] || "").toLowerCase();
+  const resMatch = videoLine.match(/\b(\d{2,5})x(\d{2,5})\b/);
+  const width = resMatch ? Number(resMatch[1]) : 0;
+  const height = resMatch ? Number(resMatch[2]) : 0;
+  const fpsMatch = videoLine.match(/(\d+(?:\.\d+)?)\s*fps\b/i) || videoLine.match(/(\d+(?:\.\d+)?)\s*tbr\b/i);
+  const fps = fpsMatch && Number(fpsMatch[1]) > 0 ? Math.round(Number(fpsMatch[1]) * 100) / 100 : 30;
+  const pixMatch = videoLine.match(/\b(yuv[a-z0-9_]+|rgb[a-z0-9_]*|bgr[a-z0-9_]*)\b/i);
+  const pixFmt = (pixMatch?.[1] || "yuv420p").toLowerCase();
+  const hasAudio = /Stream #\d+:\d+[^\n]*Audio:/i.test(stderr);
+  return { formatName, duration, width, height, fps, hasAudio, codecName, pixFmt, hasVideo: Boolean(videoLineMatch) };
+}
+
 async function probeVideo(filePath: string) {
-  const { stdout } = await execFileAsync(FFPROBE_BIN, [
-    "-v",
-    "quiet",
-    "-print_format",
-    "json",
-    "-show_format",
-    "-show_streams",
-    filePath,
-  ]);
-  const info = JSON.parse(stdout) as {
-    format?: { duration?: string; size?: string };
-    streams?: Array<{
-      codec_type?: string;
-      width?: number;
-      height?: number;
-      r_frame_rate?: string;
-      duration?: string;
-    }>;
-  };
-  const videoStream = info.streams?.find((s) => s.codec_type === "video");
-  const audioStream = info.streams?.find((s) => s.codec_type === "audio");
-  if (!videoStream || !videoStream.width || !videoStream.height) {
-    throw new Error("Uploaded file does not contain a readable video stream.");
-  }
-
-  let fps = 30;
-  if (videoStream.r_frame_rate && videoStream.r_frame_rate.includes("/")) {
-    const [num, den] = videoStream.r_frame_rate.split("/").map(Number);
-    if (num > 0 && den > 0) {
-      fps = Math.round((num / den) * 100) / 100;
+  try {
+    const { stdout } = await execFileAsync(FFPROBE_BIN, [
+      "-v",
+      "quiet",
+      "-print_format",
+      "json",
+      "-show_format",
+      "-show_streams",
+      filePath,
+    ]);
+    const info = JSON.parse(stdout) as {
+      format?: { duration?: string; size?: string };
+      streams?: Array<{
+        codec_type?: string;
+        width?: number;
+        height?: number;
+        r_frame_rate?: string;
+        duration?: string;
+      }>;
+    };
+    const videoStream = info.streams?.find((s) => s.codec_type === "video");
+    const audioStream = info.streams?.find((s) => s.codec_type === "audio");
+    if (!videoStream || !videoStream.width || !videoStream.height) {
+      throw new Error("Uploaded file does not contain a readable video stream.");
     }
-  }
 
-  const duration = Number(info.format?.duration || videoStream.duration || 0);
-  if (!Number.isFinite(duration) || duration <= 0) {
-    throw new Error("Could not determine video duration.");
-  }
+    let fps = 30;
+    if (videoStream.r_frame_rate && videoStream.r_frame_rate.includes("/")) {
+      const [num, den] = videoStream.r_frame_rate.split("/").map(Number);
+      if (num > 0 && den > 0) {
+        fps = Math.round((num / den) * 100) / 100;
+      }
+    }
 
-  return {
-    duration,
-    width: videoStream.width,
-    height: videoStream.height,
-    fps,
-    hasAudio: Boolean(audioStream),
-  };
+    const duration = Number(info.format?.duration || videoStream.duration || 0);
+    if (!Number.isFinite(duration) || duration <= 0) {
+      throw new Error("Could not determine video duration.");
+    }
+
+    return {
+      duration,
+      width: videoStream.width,
+      height: videoStream.height,
+      fps,
+      hasAudio: Boolean(audioStream),
+    };
+  } catch (err) {
+    const code = (err as { code?: string })?.code;
+    if (code !== "ENOENT") {
+      throw err;
+    }
+    const parsed = await probeWithFfmpegStderr(filePath);
+    if (!parsed.hasVideo || !parsed.width || !parsed.height) {
+      throw new Error("Uploaded file does not contain a readable video stream.");
+    }
+    if (!Number.isFinite(parsed.duration) || parsed.duration <= 0) {
+      throw new Error("Could not determine video duration.");
+    }
+    return {
+      duration: parsed.duration,
+      width: parsed.width,
+      height: parsed.height,
+      fps: parsed.fps,
+      hasAudio: parsed.hasAudio,
+    };
+  }
 }
 
 const MAX_STREAM_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -970,24 +1039,36 @@ async function ensureFastStartMp4(filePath: string): Promise<void> {
 
 async function isBrowserPlayableVideo(filePath: string): Promise<boolean> {
   try {
-    const { stdout } = await execFileAsync(FFPROBE_BIN, [
-      "-v",
-      "quiet",
-      "-print_format",
-      "json",
-      "-show_format",
-      "-show_streams",
-      filePath,
-    ]);
-    const info = JSON.parse(stdout) as {
-      format?: { format_name?: string };
-      streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
-    };
-    const vStream = info.streams?.find((s) => s.codec_type === "video");
-    if (!vStream) return false;
-    const fmt = (info.format?.format_name || "").toLowerCase();
-    const codec = (vStream.codec_name || "").toLowerCase();
-    const pix = (vStream.pix_fmt || "yuv420p").toLowerCase();
+    let fmt = "";
+    let codec = "";
+    let pix = "yuv420p";
+    try {
+      const { stdout } = await execFileAsync(FFPROBE_BIN, [
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        filePath,
+      ]);
+      const info = JSON.parse(stdout) as {
+        format?: { format_name?: string };
+        streams?: Array<{ codec_type?: string; codec_name?: string; pix_fmt?: string }>;
+      };
+      const vStream = info.streams?.find((s) => s.codec_type === "video");
+      if (!vStream) return false;
+      fmt = (info.format?.format_name || "").toLowerCase();
+      codec = (vStream.codec_name || "").toLowerCase();
+      pix = (vStream.pix_fmt || "yuv420p").toLowerCase();
+    } catch (err) {
+      if ((err as { code?: string })?.code !== "ENOENT") throw err;
+      const parsed = await probeWithFfmpegStderr(filePath);
+      if (!parsed.hasVideo) return false;
+      fmt = parsed.formatName;
+      codec = parsed.codecName;
+      pix = parsed.pixFmt;
+    }
     const containerOk = fmt.includes("mp4") || fmt.includes("webm") || fmt.includes("mov");
     const codecOk = codec === "h264" || codec === "vp8" || codec === "vp9" || codec === "av1";
     const pixOk = codec !== "h264" || pix === "yuv420p" || pix === "yuvj420p";
@@ -4269,6 +4350,7 @@ const upload = multer({
 });
 
 async function startServer() {
+  await ensureFfmpegBinary();
   const app = express();
 
   app.set("trust proxy", true);
