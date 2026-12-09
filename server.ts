@@ -12,6 +12,23 @@ import { createGunzip } from "zlib";
 import { pipeline } from "stream/promises";
 import { Readable } from "stream";
 import { AsyncLocalStorage } from "async_hooks";
+import {
+  runTaskWithFallback,
+  runTtsWithFallback,
+  getPublicModelCatalog,
+  getProviderKeys,
+  MODEL_REGISTRY,
+  type AiTaskType,
+  type TaskCompatibilityRequirements,
+} from "./server/aiRouter.ts";
+import {
+  computeNeonOutlineMetrics,
+  getNeonOutlineTimeline,
+  hexToAssBgr,
+  resolveNeonOutlineConfig,
+  splitBeatIntoTwoLines,
+} from "./src/lib/neonOutline.ts";
+import type { NeonOutlineConfig } from "./src/types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -46,12 +63,20 @@ function collectFontFilesRecursive(dirPath: string, depth = 0): string[] {
 function ensureFfmpegFonts(): void {
   try {
     fs.mkdirSync(RUNTIME_FONTS_DIR, { recursive: true });
-    const searchRoots = [
+    const moduleDir =
+      typeof import.meta.dirname === "string" ? import.meta.dirname : process.cwd();
+    const candidateRoots = [
+      path.resolve(process.cwd(), "public/fonts"),
+      path.resolve(process.cwd(), "dist/fonts"),
+      path.resolve(process.cwd(), "fonts"),
+      path.resolve(moduleDir, "public/fonts"),
+      path.resolve(moduleDir, "dist/fonts"),
+      path.resolve(moduleDir, "fonts"),
       "/usr/share/fonts",
       "/usr/local/share/fonts",
       "/system/fonts",
-      path.resolve(process.cwd(), "public/fonts"),
     ];
+    const searchRoots = Array.from(new Set(candidateRoots));
     const seenNames = new Set<string>();
     let linkedCount = 0;
 
@@ -64,10 +89,10 @@ function ensureFfmpegFonts(): void {
         const destPath = path.join(RUNTIME_FONTS_DIR, base);
         if (!fs.existsSync(destPath)) {
           try {
-            fs.symlinkSync(srcPath, destPath);
+            fs.copyFileSync(srcPath, destPath);
           } catch {
             try {
-              fs.copyFileSync(srcPath, destPath);
+              fs.symlinkSync(srcPath, destPath);
             } catch {
               continue;
             }
@@ -81,26 +106,26 @@ function ensureFfmpegFonts(): void {
       RESOLVED_FONTS_DIR = RUNTIME_FONTS_DIR;
     }
 
-    const systemFontsConf = "/etc/fonts/fonts.conf";
-    if (fs.existsSync(systemFontsConf)) {
-      RESOLVED_FONTCONFIG_FILE = systemFontsConf;
-      RESOLVED_FONTCONFIG_PATH = "/etc/fonts";
-    } else if (RESOLVED_FONTS_DIR) {
-      const confXml = [
-        '<?xml version="1.0"?>',
-        '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">',
-        "<fontconfig>",
-        `  <dir>${RUNTIME_FONTS_DIR}</dir>`,
-        '  <dir>/usr/share/fonts</dir>',
-        '  <cachedir>/tmp/klipcut/fontcache</cachedir>',
-        "</fontconfig>",
-        "",
-      ].join("\n");
-      fs.mkdirSync("/tmp/klipcut/fontcache", { recursive: true });
-      fs.writeFileSync(RUNTIME_FONTS_CONF, confXml, "utf-8");
-      RESOLVED_FONTCONFIG_FILE = RUNTIME_FONTS_CONF;
-      RESOLVED_FONTCONFIG_PATH = "/tmp/klipcut";
-    }
+    const dirLines = [
+      `  <dir>${RUNTIME_FONTS_DIR}</dir>`,
+      ...(fs.existsSync("/usr/share/fonts") ? ['  <dir>/usr/share/fonts</dir>'] : []),
+      ...(fs.existsSync("/usr/local/share/fonts") ? ['  <dir>/usr/local/share/fonts</dir>'] : []),
+      ...(fs.existsSync("/etc/fonts/conf.d")
+        ? ['  <include ignore_missing="yes">/etc/fonts/conf.d</include>']
+        : []),
+    ];
+    const confXml = [
+      '<?xml version="1.0"?>',
+      "<fontconfig>",
+      ...dirLines,
+      '  <cachedir>/tmp/klipcut/fontcache</cachedir>',
+      "</fontconfig>",
+      "",
+    ].join("\n");
+    fs.mkdirSync("/tmp/klipcut/fontcache", { recursive: true });
+    fs.writeFileSync(RUNTIME_FONTS_CONF, confXml, "utf-8");
+    RESOLVED_FONTCONFIG_FILE = RUNTIME_FONTS_CONF;
+    RESOLVED_FONTCONFIG_PATH = "/tmp/klipcut";
   } catch (err) {
     console.warn("Font discovery warning:", err instanceof Error ? err.message : err);
   }
@@ -108,10 +133,10 @@ function ensureFfmpegFonts(): void {
 
 async function runFfmpeg(args: string[]) {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (RESOLVED_FONTCONFIG_FILE && !env.FONTCONFIG_FILE) {
+  if (RESOLVED_FONTCONFIG_FILE) {
     env.FONTCONFIG_FILE = RESOLVED_FONTCONFIG_FILE;
   }
-  if (RESOLVED_FONTCONFIG_PATH && !env.FONTCONFIG_PATH) {
+  if (RESOLVED_FONTCONFIG_PATH) {
     env.FONTCONFIG_PATH = RESOLVED_FONTCONFIG_PATH;
   }
   return execFileAsync(FFMPEG_BIN, args, { env });
@@ -197,6 +222,8 @@ interface CaptionBeat {
   start: number;
   end: number;
   text: string;
+  line1?: string;
+  line2?: string;
   emphasisWord?: string;
   words?: CaptionWord[];
 }
@@ -311,11 +338,13 @@ interface ClipCandidate {
     | "ae-word-snap"
     | "ae-cinematic-fade"
     | "ae-drip-glow"
+    | "neon-outline"
     | "none";
   captionMode?: "phrase" | "single-word";
   captionOffset?: number;
   captionPosition: "bottom" | "middle" | "top";
   captionSize: "sm" | "md" | "lg";
+  neonOutlineConfig?: NeonOutlineConfig;
   subtitleLanguage?: "auto" | "en" | "hinglish" | "hi" | "es";
   onScreenTextEnabled?: boolean;
   onScreenTextStyle?:
@@ -948,79 +977,20 @@ function checkAuthRateLimit(ip: string): boolean {
   return true;
 }
 
-let geminiQuotaCooldownUntil = 0;
-
 interface AiModelOption {
   id: string;
   label: string;
-  provider: "auto" | "gemini" | "openrouter";
+  provider: "auto" | "gemini" | "openai" | "groq";
   description: string;
   supportsAudio: boolean;
 }
-
-const AI_MODEL_CATALOG: AiModelOption[] = [
-  {
-    id: "auto",
-    label: "Auto (Best Available)",
-    provider: "auto",
-    description: "Automatically picks the best configured provider and model",
-    supportsAudio: true,
-  },
-  {
-    id: "gemini-4-hydrogen",
-    label: "Gemini 4 Flash",
-    provider: "gemini",
-    description: "Fast multimodal video, audio & caption alignment via Gemini API",
-    supportsAudio: true,
-  },
-  {
-    id: "gemini-3.1-flash-lite",
-    label: "Gemini 3.1 Flash Lite",
-    provider: "gemini",
-    description: "Ultra-fast, lightweight Gemini model for rapid edits",
-    supportsAudio: true,
-  },
-  {
-    id: "openrouter:google/gemini-2.5-flash",
-    label: "OpenRouter · Gemini 2.5 Flash",
-    provider: "openrouter",
-    description: "Fast multimodal audio + vision via OpenRouter",
-    supportsAudio: true,
-  },
-  {
-    id: "openrouter:google/gemini-2.5-pro",
-    label: "OpenRouter · Gemini 2.5 Pro",
-    provider: "openrouter",
-    description: "Highest-accuracy reasoning & subtitle alignment via OpenRouter",
-    supportsAudio: true,
-  },
-  {
-    id: "openrouter:google/gemini-2.5-flash-lite",
-    label: "OpenRouter · Gemini 2.5 Flash Lite",
-    provider: "openrouter",
-    description: "Low-cost rapid OpenRouter model",
-    supportsAudio: true,
-  },
-  {
-    id: "openrouter:openai/gpt-4o-audio-preview",
-    label: "OpenRouter · GPT-4o Audio",
-    provider: "openrouter",
-    description: "OpenAI multimodal audio preview via OpenRouter",
-    supportsAudio: true,
-  },
-];
 
 function sanitizeAiModel(raw: unknown): string {
   if (typeof raw !== "string") return "auto";
   const val = raw.trim().slice(0, 120);
   if (!val || val === "auto") return "auto";
-  if (val === "gemini-4-hydrogen" || val === "gemini-3.1-flash-lite") return val;
-  if (val.startsWith("openrouter:")) {
-    const slug = val.slice("openrouter:".length).trim();
-    if (/^[a-zA-Z0-9._:/-]{3,100}$/.test(slug)) {
-      return `openrouter:${slug}`;
-    }
-  }
+  if (val === "gemini-3.1-flash-lite") return "gemini-3.8-flash";
+  if (MODEL_REGISTRY[val]) return val;
   return "auto";
 }
 
@@ -1051,92 +1021,25 @@ const aiModelContext = new AsyncLocalStorage<string>();
 
 function getModelRouting(overrideModel?: string): {
   id: string;
-  provider: "auto" | "gemini" | "openrouter";
-  geminiModel?: string;
-  openRouterSlug?: string;
+  provider: "auto" | "gemini" | "openai" | "groq";
 } {
   const id = sanitizeAiModel(overrideModel || aiModelContext.getStore() || activeAiModel);
-  if (id === "gemini-4-hydrogen" || id === "gemini-3.1-flash-lite") {
-    return { id, provider: "gemini", geminiModel: id };
-  }
-  if (id.startsWith("openrouter:")) {
-    return {
-      id,
-      provider: "openrouter",
-      openRouterSlug: id.slice("openrouter:".length).trim(),
-    };
+  const spec = MODEL_REGISTRY[id];
+  if (spec) {
+    return { id, provider: spec.provider };
   }
   return { id: "auto", provider: "auto" };
 }
 
 function getGeminiApiKey(): string | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") return null;
-  return apiKey;
+  return getProviderKeys().gemini;
 }
 
-function getOpenRouterApiKey(): string | null {
-  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
-  if (!apiKey || apiKey === "MY_OPENROUTER_API_KEY") return null;
-  return apiKey;
-}
-
-function getOpenRouterModel(overrideSlug?: string): string {
-  return (
-    overrideSlug?.trim() ||
-    getModelRouting().openRouterSlug ||
-    process.env.OPENROUTER_MODEL?.trim() ||
-    "google/gemini-2.5-flash"
-  );
-}
-
-function shouldPreferOpenRouter(): boolean {
-  const openRouterKey = getOpenRouterApiKey();
-  const routing = getModelRouting();
-  if (routing.provider === "openrouter") {
-    return true;
-  }
-  if (routing.provider === "gemini") {
-    return false;
-  }
-  if (!openRouterKey) return false;
-  const providerPref = process.env.AI_PROVIDER?.trim().toLowerCase();
-  if (providerPref === "gemini" && getGeminiApiKey() && Date.now() >= geminiQuotaCooldownUntil) {
-    return false;
-  }
-  return true;
-}
-
-function getAiClient(): GoogleGenAI | null {
+function getAiClientOrNull(): GoogleGenAI | null {
   const geminiKey = getGeminiApiKey();
-  const openRouterKey = getOpenRouterApiKey();
-  if (!geminiKey && !openRouterKey) {
-    throw new Error(
-      "No AI API key configured. Please add GEMINI_API_KEY or OPENROUTER_API_KEY in Settings > Secrets."
-    );
-  }
-  if (!geminiKey) {
-    return null;
-  }
+  if (!geminiKey) return null;
   return new GoogleGenAI({
     apiKey: geminiKey,
-    httpOptions: {
-      timeout: 120000,
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
-}
-
-function getTtsAiClient() {
-  const apiKey = getGeminiApiKey();
-  if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured for TTS.");
-  }
-  return new GoogleGenAI({
-    apiKey,
-    apiVersion: "v1beta",
     httpOptions: {
       timeout: 120000,
       headers: {
@@ -1153,6 +1056,7 @@ function isRetryableGeminiError(err: unknown): boolean {
     msg.includes("429") ||
     msg.includes("RESOURCE_EXHAUSTED") ||
     lower.includes("quota") ||
+    lower.includes("rate limit") ||
     msg.includes("500") ||
     msg.includes("INTERNAL") ||
     msg.includes("502") ||
@@ -1183,24 +1087,17 @@ function formatGeminiError(err: unknown, fallback: string): string {
     // raw text
   }
   const lower = `${raw} ${msg}`.toLowerCase();
-  if (lower.includes("openrouter")) {
-    if (raw.includes("401") || lower.includes("invalid") || lower.includes("unauthorized")) {
-      return "OpenRouter API key is invalid or unauthorized. Please verify OPENROUTER_API_KEY in Settings > Secrets.";
-    }
-    if (raw.includes("402") || lower.includes("credits") || lower.includes("insufficient")) {
-      return "OpenRouter account credits reached or exhausted. Add credits on OpenRouter or switch to a free/low-cost model in OPENROUTER_MODEL.";
-    }
-    if (raw.includes("429") || lower.includes("rate limit")) {
-      return "OpenRouter rate limit reached. Please wait a few seconds and try again.";
-    }
-    return msg || fallback;
+  const keys = getProviderKeys();
+  if (!keys.hasGeminiKey && !keys.hasOpenAiKey && !keys.hasGroqKey) {
+    return "No AI provider API key is configured. Set GEMINI_API_KEY, OPENAI_API_KEY, or GROQ_API_KEY in server secrets.";
   }
   if (
     raw.includes("429") ||
     raw.includes("RESOURCE_EXHAUSTED") ||
-    lower.includes("quota")
+    lower.includes("quota") ||
+    lower.includes("rate limit")
   ) {
-    return "Gemini API quota reached. Upgrade to a billing-enabled GEMINI_API_KEY or add OPENROUTER_API_KEY in Settings > Secrets, or open any uploaded video in Studio to create custom clips, edit text manually, and export MP4s directly.";
+    return "All compatible AI models reached their rate limit or quota. Please wait a moment and try again, or edit manually in Studio.";
   }
   if (
     raw.includes("503") ||
@@ -1208,7 +1105,7 @@ function formatGeminiError(err: unknown, fallback: string): string {
     lower.includes("high demand") ||
     lower.includes("overloaded")
   ) {
-    return "AI servers are experiencing a temporary spike in demand. Please wait a few seconds and try again — or open your video in Studio to trim clips, edit captions, and export MP4s directly.";
+    return "All compatible AI providers are experiencing a temporary spike in demand. Please wait a few seconds and try again.";
   }
   if (
     raw.includes("504") ||
@@ -1221,17 +1118,6 @@ function formatGeminiError(err: unknown, fallback: string): string {
   return msg || fallback;
 }
 
-function isHighDemandError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  const lower = msg.toLowerCase();
-  return (
-    msg.includes("503") ||
-    msg.includes("UNAVAILABLE") ||
-    lower.includes("high demand") ||
-    lower.includes("overloaded")
-  );
-}
-
 function isQuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
   return (
@@ -1241,385 +1127,45 @@ function isQuotaError(err: unknown): boolean {
   );
 }
 
-function simplifySchemaForPrompt(schema: unknown, depth = 0): unknown {
-  if (!schema || typeof schema !== "object" || depth > 5) return schema;
-  const s = schema as Record<string, unknown>;
-  const rawType = typeof s.type === "string" ? s.type.toLowerCase() : "object";
-  if (rawType === "array") {
-    return [simplifySchemaForPrompt(s.items, depth + 1)];
-  }
-  if (rawType === "object" && s.properties && typeof s.properties === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(s.properties as Record<string, unknown>)) {
-      out[k] = simplifySchemaForPrompt(v, depth + 1);
-    }
-    return out;
-  }
-  return rawType;
-}
-
-function extractOpenRouterJsonText(rawText: string, expectsArray: boolean, expectsJson: boolean): string {
-  let cleaned = rawText.trim();
-  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
-  if (fenceMatch?.[1]) {
-    cleaned = fenceMatch[1].trim();
-  }
-  if (!expectsJson) return cleaned;
-
-  const tryParse = (str: string): unknown | undefined => {
-    try {
-      return JSON.parse(str);
-    } catch {
-      return undefined;
-    }
-  };
-
-  let parsed = tryParse(cleaned);
-  if (parsed === undefined) {
-    const startIdx = expectsArray ? cleaned.indexOf("[") : cleaned.indexOf("{");
-    const endIdx = expectsArray ? cleaned.lastIndexOf("]") : cleaned.lastIndexOf("}");
-    if (startIdx >= 0 && endIdx > startIdx) {
-      const sliced = cleaned.slice(startIdx, endIdx + 1);
-      parsed = tryParse(sliced);
-      if (parsed !== undefined) cleaned = sliced;
-    }
-  }
-
-  if (expectsArray && parsed && !Array.isArray(parsed) && typeof parsed === "object") {
-    for (const val of Object.values(parsed as Record<string, unknown>)) {
-      if (Array.isArray(val)) {
-        return JSON.stringify(val);
-      }
-    }
-  }
-
-  if (parsed !== undefined) {
-    return JSON.stringify(parsed);
-  }
-  return cleaned;
-}
-
-type OpenRouterPart =
-  | { type: "text"; text: string }
-  | { type: "image_url"; image_url: { url: string } }
-  | { type: "input_audio"; input_audio: { data: string; format: string } };
-
-function buildOpenRouterMessages(
-  contents: unknown,
-  schemaGuide: string | null,
-  includeAudio: boolean
-): { messages: Array<{ role: string; content: string | OpenRouterPart[] }>; hadAudio: boolean } {
-  let hadAudio = false;
-  const convertParts = (rawParts: unknown[]): OpenRouterPart[] => {
-    const out: OpenRouterPart[] = [];
-    for (const p of rawParts) {
-      if (!p || typeof p !== "object") continue;
-      const partObj = p as Record<string, unknown>;
-      if (typeof partObj.text === "string" && partObj.text.trim()) {
-        out.push({ type: "text", text: partObj.text });
-      } else if (partObj.inlineData && typeof partObj.inlineData === "object") {
-        const inline = partObj.inlineData as { mimeType?: string; data?: string };
-        const mime = String(inline.mimeType || "").toLowerCase();
-        const data = String(inline.data || "");
-        if (!data) continue;
-        if (mime.startsWith("image/")) {
-          out.push({ type: "image_url", image_url: { url: `data:${mime};base64,${data}` } });
-        } else if (mime.startsWith("audio/")) {
-          hadAudio = true;
-          if (includeAudio) {
-            const format = mime.includes("mp3") || mime.includes("mpeg") ? "mp3" : "wav";
-            out.push({ type: "input_audio", input_audio: { data, format } });
-          }
-        }
-      }
-    }
-    return out;
-  };
-
-  const messages: Array<{ role: string; content: string | OpenRouterPart[] }> = [];
-  if (schemaGuide) {
-    messages.push({ role: "system", content: schemaGuide });
-  }
-
-  if (typeof contents === "string") {
-    messages.push({ role: "user", content: contents });
-  } else if (Array.isArray(contents)) {
-    for (const entry of contents) {
-      if (typeof entry === "string") {
-        messages.push({ role: "user", content: entry });
-      } else if (entry && typeof entry === "object") {
-        const obj = entry as { role?: string; parts?: unknown[] };
-        const role = obj.role === "model" ? "assistant" : obj.role || "user";
-        const converted = Array.isArray(obj.parts) ? convertParts(obj.parts) : [];
-        if (converted.length > 0) {
-          messages.push({ role, content: converted });
-        }
-      }
-    }
-  } else if (contents && typeof contents === "object") {
-    const obj = contents as { parts?: unknown[] };
-    const converted = Array.isArray(obj.parts) ? convertParts(obj.parts) : [];
-    messages.push({
-      role: "user",
-      content: converted.length > 0 ? converted : JSON.stringify(contents),
-    });
-  }
-
-  return { messages, hadAudio };
-}
-
-async function callOpenRouter(opts: {
-  contents: unknown;
-  config?: Record<string, unknown>;
-  requireAudio?: boolean;
-  preferredOpenRouterModel?: string;
-}): Promise<{ text: string }> {
-  const apiKey = getOpenRouterApiKey();
-  if (!apiKey) {
-    throw new Error("OPENROUTER_API_KEY is not configured in Settings > Secrets.");
-  }
-
-  const responseSchema = opts.config?.responseSchema as Record<string, unknown> | undefined;
-  const expectsJson = opts.config?.responseMimeType === "application/json" || Boolean(responseSchema);
-  const expectsArray =
-    typeof responseSchema?.type === "string" && responseSchema.type.toUpperCase() === "ARRAY";
-
-  const schemaGuide = expectsJson
-    ? `Return ONLY valid raw JSON (no markdown fences, no commentary). ${
-        expectsArray ? "The top-level value MUST be a JSON array." : "The top-level value MUST be a JSON object."
-      }${
-        responseSchema
-          ? ` Follow this exact JSON shape:\n${JSON.stringify(simplifySchemaForPrompt(responseSchema), null, 2)}`
-          : ""
-      }`
-    : null;
-
-  const preferredModel = getOpenRouterModel(opts.preferredOpenRouterModel);
-  const { hadAudio: promptHasAudio } = buildOpenRouterMessages(opts.contents, schemaGuide, true);
-  const mustIncludeAudio = Boolean(opts.requireAudio || promptHasAudio);
-
-  const modelCandidates = mustIncludeAudio
-    ? Array.from(
-        new Set([
-          preferredModel,
-          "google/gemini-2.5-flash",
-          "google/gemini-2.5-pro",
-          "google/gemini-2.5-flash-lite",
-          "openai/gpt-4o-audio-preview",
-        ])
-      ).filter((m) => m !== "openai/gpt-4o-mini")
-    : Array.from(
-        new Set([preferredModel, "google/gemini-2.5-flash", "google/gemini-2.5-flash-lite", "openai/gpt-4o-mini"])
-      );
-
-  let lastErr: unknown = null;
-  for (const model of modelCandidates) {
-    // NEVER drop audio for audio-bearing prompts (dropping audio causes hallucinated subtitles)
-    const audioAttempts = mustIncludeAudio ? [true] : [false];
-
-    for (const includeAudio of audioAttempts) {
-      const { messages } = buildOpenRouterMessages(opts.contents, schemaGuide, includeAudio);
-      const useJsonObjectFormat = expectsJson && !expectsArray;
-
-      for (const useResponseFormat of useJsonObjectFormat ? [true, false] : [false]) {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 120000);
-        try {
-          const payload: Record<string, unknown> = {
-            model,
-            messages,
-            temperature: 0.15,
-          };
-          if (useResponseFormat) {
-            payload.response_format = { type: "json_object" };
-          }
-
-          const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${apiKey}`,
-              "Content-Type": "application/json",
-              "HTTP-Referer": "https://klipcut.studio",
-              "X-Title": "KlipCut Studio",
-            },
-            body: JSON.stringify(payload),
-            signal: controller.signal,
-          });
-
-          const rawBody = await resp.text();
-          if (!resp.ok) {
-            const err = new Error(`OpenRouter (${model}) HTTP ${resp.status}: ${rawBody.slice(0, 400)}`);
-            lastErr = err;
-            if (resp.status === 401 || resp.status === 402) {
-              throw err;
-            }
-            // Retry without response_format or try next audio-capable model if this model rejects it
-            if (resp.status === 400 || resp.status === 404 || resp.status === 422) {
-              continue;
-            }
-            break;
-          }
-
-          const parsedResp = JSON.parse(rawBody) as {
-            choices?: Array<{ message?: { content?: string | Array<{ text?: string }> } }>;
-          };
-          const rawContent = parsedResp.choices?.[0]?.message?.content;
-          const contentText =
-            typeof rawContent === "string"
-              ? rawContent
-              : Array.isArray(rawContent)
-              ? rawContent.map((c) => c?.text || "").join("")
-              : "";
-
-          if (!contentText.trim()) {
-            lastErr = new Error(`OpenRouter (${model}) returned an empty response.`);
-            continue;
-          }
-
-          const extracted = extractOpenRouterJsonText(contentText, expectsArray, expectsJson);
-          if (expectsJson) {
-            try {
-              const parsedJson = JSON.parse(extracted);
-              if (expectsArray && !Array.isArray(parsedJson)) {
-                lastErr = new Error(`OpenRouter (${model}) did not return a JSON array.`);
-                continue;
-              }
-            } catch {
-              lastErr = new Error(`OpenRouter (${model}) returned invalid JSON.`);
-              continue;
-            }
-          }
-
-          return {
-            text: extracted,
-          };
-        } catch (err) {
-          lastErr = err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("HTTP 401") || msg.includes("HTTP 402")) {
-            throw err;
-          }
-        } finally {
-          clearTimeout(timer);
-        }
-      }
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error("OpenRouter AI request failed.");
-}
-
 async function generateWithFallback(
-  ai: GoogleGenAI | null,
+  _ai: GoogleGenAI | null,
   opts: {
+    task?: AiTaskType;
     contents: unknown;
     config?: Record<string, unknown>;
     primaryModel?: string;
     fallbackModel?: string;
     requireAudio?: boolean;
+    requirements?: TaskCompatibilityRequirements;
+    asrHint?: string;
+    asrLanguage?: string;
   }
 ) {
-  const hasOpenRouter = Boolean(getOpenRouterApiKey());
   const routing = getModelRouting();
+  const preferred =
+    routing.id !== "auto"
+      ? routing.id
+      : opts.primaryModel && MODEL_REGISTRY[opts.primaryModel]
+      ? opts.primaryModel
+      : "auto";
+  const inferredTask: AiTaskType =
+    opts.task || (opts.requireAudio ? "audio_transcription" : "text_generation");
+  const reqs: TaskCompatibilityRequirements = {
+    ...opts.requirements,
+    ...(opts.requireAudio && inferredTask !== "audio_transcription"
+      ? { requiresAudioInput: true }
+      : {}),
+  };
 
-  if (routing.provider === "openrouter") {
-    if (!hasOpenRouter) {
-      throw new Error(
-        "OPENROUTER_API_KEY is not configured in Settings > Secrets. Add your key or switch AI Model to Auto / Gemini."
-      );
-    }
-    return await callOpenRouter({
-      ...opts,
-      preferredOpenRouterModel: routing.openRouterSlug,
-    });
-  }
-
-  if (routing.provider === "auto" && hasOpenRouter && (!ai || shouldPreferOpenRouter() || Date.now() < geminiQuotaCooldownUntil)) {
-    try {
-      return await callOpenRouter(opts);
-    } catch (orErr) {
-      if (!ai || Date.now() < geminiQuotaCooldownUntil) {
-        throw orErr;
-      }
-      // Fall through to Gemini if available and not in cooldown
-    }
-  }
-
-  if (!ai) {
-    if (routing.provider === "gemini") {
-      throw new Error(
-        "GEMINI_API_KEY is not configured in Settings > Secrets. Add your key or switch AI Model to Auto / OpenRouter."
-      );
-    }
-    throw new Error(
-      "No AI API key configured. Please add GEMINI_API_KEY or OPENROUTER_API_KEY in Settings > Secrets."
-    );
-  }
-
-  const primary =
-    routing.provider === "gemini" && routing.geminiModel
-      ? routing.geminiModel
-      : opts.primaryModel || "gemini-4-hydrogen";
-  const fallback =
-    routing.provider === "gemini" && routing.geminiModel
-      ? routing.geminiModel === "gemini-3.1-flash-lite"
-        ? "gemini-4-hydrogen"
-        : "gemini-3.1-flash-lite"
-      : opts.fallbackModel || "gemini-3.1-flash-lite";
-  const attempts: Array<{ model: string; waitMs: number; usePrimaryConfig: boolean; skipOnBusy?: boolean; fallbackRetry?: boolean }> = [
-    { model: primary, waitMs: 0, usePrimaryConfig: true },
-    { model: primary, waitMs: 900, usePrimaryConfig: true, skipOnBusy: true },
-    { model: fallback, waitMs: 600, usePrimaryConfig: false },
-    { model: fallback, waitMs: 1600, usePrimaryConfig: false, fallbackRetry: true },
-    { model: fallback, waitMs: 2800, usePrimaryConfig: false, fallbackRetry: true },
-  ];
-
-  let lastErr: unknown = null;
-  let sawBusyOnPrimary = false;
-  let sawQuotaError = false;
-  for (const attempt of attempts) {
-    if (attempt.skipOnBusy && sawBusyOnPrimary) {
-      continue;
-    }
-    if (attempt.fallbackRetry && sawQuotaError) {
-      break;
-    }
-    if (attempt.waitMs > 0) {
-      await new Promise((r) => setTimeout(r, attempt.waitMs));
-    }
-    try {
-      const cfg = { ...(opts.config || {}) };
-      if (!attempt.usePrimaryConfig) {
-        delete cfg.thinkingConfig;
-      }
-      return await ai.models.generateContent({
-        model: attempt.model,
-        contents: opts.contents as never,
-        config: Object.keys(cfg).length > 0 ? (cfg as never) : undefined,
-      });
-    } catch (err) {
-      lastErr = err;
-      const quotaHit = isQuotaError(err);
-      if (quotaHit) {
-        sawQuotaError = true;
-        geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
-      }
-      if (attempt.model === primary && (isHighDemandError(err) || quotaHit)) {
-        sawBusyOnPrimary = true;
-      }
-      if (!isRetryableGeminiError(err)) {
-        if (hasOpenRouter) {
-          return await callOpenRouter(opts);
-        }
-        throw err;
-      }
-    }
-  }
-
-  if (hasOpenRouter) {
-    return await callOpenRouter(opts);
-  }
-  throw lastErr;
+  return runTaskWithFallback({
+    task: inferredTask,
+    contents: opts.contents,
+    config: opts.config,
+    preferredModel: preferred,
+    requirements: reqs,
+    asrHint: opts.asrHint,
+    asrLanguage: opts.asrLanguage,
+  });
 }
 
 function clamp(n: number, min: number, max: number) {
@@ -2147,11 +1693,13 @@ function buildAssContent(opts: {
     | "ae-word-snap"
     | "ae-cinematic-fade"
     | "ae-drip-glow"
+    | "neon-outline"
     | "none";
   mode: "phrase" | "single-word";
   offset: number;
   position: "bottom" | "middle" | "top";
   size: "sm" | "md" | "lg";
+  neonOutlineConfig?: NeonOutlineConfig;
   clipStart: number;
   clipEnd: number;
   captions: CaptionBeat[];
@@ -2262,6 +1810,7 @@ function buildAssContent(opts: {
     offset,
     position,
     size,
+    neonOutlineConfig,
     clipStart,
     clipEnd,
     captions,
@@ -2287,11 +1836,11 @@ function buildAssContent(opts: {
   const marginV =
     position === "middle"
       ? 20
-      : outH > outW
-      ? Math.round(outH * 0.14)
-      : Math.round(outH * 0.08);
+      : Math.round(outH * 0.12);
 
-  const scaleFactor = outH / 1280;
+  // Match ClipPlayer.tsx stage proportions across 9:16 (290x515), 1:1 (360x360), and 16:9 (600x337.5)
+  const scaleFactor =
+    outH > outW ? outH / 1280 : outW === outH ? outH / 1040 : outH / 980;
   const baseFont = size === "sm" ? 42 : size === "lg" ? 64 : 52;
   const fontSize = Math.round(baseFont * scaleFactor);
 
@@ -2423,10 +1972,17 @@ function buildAssContent(opts: {
     osShadow = 0;
   } else if (onScreenTextStyle === "minimal") {
     osPrimary = "&H00F8FAFC";
-    osOutlineCol = "&H000F172A";
+    osOutlineCol = "&H402A170F";
     osBackCol = "&H990F172A";
     osBorderStyle = 3;
     osOutline = Math.max(5, Math.round(8 * scaleFactor));
+    osShadow = 0;
+  } else if (onScreenTextStyle === "banner") {
+    osPrimary = "&H00FFFFFF";
+    osOutlineCol = "&H26110D09";
+    osBackCol = "&HCC090D11";
+    osBorderStyle = 3;
+    osOutline = Math.max(6, Math.round(11 * scaleFactor));
     osShadow = 0;
   } else if (osAePalette) {
     osPrimary = osAePalette.core;
@@ -2474,6 +2030,7 @@ PlayResX: ${outW}
 PlayResY: ${outH}
 WrapStyle: 0
 ScaledBorderAndShadow: yes
+YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
@@ -2484,6 +2041,7 @@ Style: OnScreenGlow,Noto Sans,${osFontSize},${osGlowPrimary},&H000000FF,${osGlow
 Style: ViralStamp,Liberation Serif,${stampFontSize},&H00C87AF4,&H000000FF,&H00120B08,&H90000000,-1,0,0,0,100,100,2,0,1,${stampOutline},${Math.max(3, Math.round(4 * scaleFactor))},5,32,32,20,1
 Style: PinnedTag,Noto Sans,${tagFontSize},&H00C87AF4,&H000000FF,&H00090D11,&H80000000,-1,0,0,0,100,100,1,0,1,${Math.max(3, Math.round(4 * scaleFactor))},2,2,32,32,${Math.round(outH * 0.055)},1
 Style: Watermark,Noto Sans,${wmFontSize},&H${wmAlphaHex}FFFFFF,&H000000FF,&H${wmAlphaHex}090D11,&H00000000,-1,0,0,0,100,100,0.5,0,1,${Math.max(2, Math.round(2.5 * scaleFactor))},${Math.max(1, Math.round(2 * scaleFactor))},${wmAlign},${wmMargin},${wmMargin},${wmMargin},1
+Style: NeonBase,Liberation Sans,${fontSize},&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,32,32,20,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -2598,15 +2156,26 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const cleanText = item.text.trim();
 
       let osFormatted = escapeAssText(cleanText);
+      const osIsBox = osBorderStyle === 3;
       const emitOsGlow =
         Boolean(osAePalette) ||
-        (onScreenTextStyle !== "white-box" &&
-          onScreenTextStyle !== "lime-box" &&
+        (!osIsBox &&
           (onScreenTextAnimation === "ae-ember-type" ||
             onScreenTextAnimation === "ae-crimson-split" ||
             onScreenTextAnimation === "ae-word-blur" ||
             onScreenTextAnimation === "ae-glow-drift"));
-      const osFinalHex = onScreenTextStyle === "ae-ember-red" ? "&H3B3BFF&" : "&HFFFFFF&";
+      const osBaseHex = `${osPrimary.replace(/^&H00/, "&H")}&`;
+      const osFinalHex =
+        onScreenTextStyle === "ae-ember-red"
+          ? "&H3B3BFF&"
+          : osIsBox
+          ? osBaseHex
+          : "&HFFFFFF&";
+      const osCrimsonHex =
+        onScreenTextStyle === "white-box" || onScreenTextStyle === "lime-box"
+          ? "&H1C1CE6&"
+          : "&H3B3BFF&";
+      const osOutlineTag = osAePalette || osIsBox ? "" : `\\3c${osOutlineCol}&`;
 
       if (onScreenTextAnimation === "pop") {
         osFormatted = `${osPosTag}{\\fscx76\\fscy76\\fad(60,60)\\t(0,95,\\fscx108\\fscy108)\\t(95,175,\\fscx100\\fscy100)}${osFormatted}`;
@@ -2616,7 +2185,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       } else if (onScreenTextAnimation === "zoom-slam") {
         osFormatted = `${osPosTag}{\\fscx142\\fscy142\\blur4\\alpha&HAA&\\t(0,95,\\fscx95\\fscy95\\blur0\\alpha&H00&)\\t(95,165,\\fscx100\\fscy100)}${osFormatted}`;
       } else if (onScreenTextAnimation === "glow") {
-        osFormatted = `${osPosTag}{\\fad(90,70)\\blur3\\t(0,220,\\blur0\\3c${highlightAss}&)}${osFormatted}`;
+        osFormatted = osIsBox
+          ? `${osPosTag}{\\fad(90,70)\\fscx96\\fscy96\\t(0,180,\\fscx100\\fscy100)}${osFormatted}`
+          : `${osPosTag}{\\fad(90,70)\\blur3\\t(0,220,\\blur0\\3c${highlightAss}&)}${osFormatted}`;
       } else if (onScreenTextAnimation === "fade-in") {
         osFormatted = `${osPosTag}{\\fad(320,160)}${osFormatted}`;
       } else if (onScreenTextAnimation === "ae-ember-type") {
@@ -2629,12 +2200,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           osWords
             .map((w, wi) => {
               const wTargetCol =
-                onScreenTextStyle === "ae-ember-red" || wi >= splitIdx ? "&H3B3BFF&" : osFinalHex;
+                onScreenTextStyle === "ae-ember-red" || wi >= splitIdx ? osCrimsonHex : osFinalHex;
               return Array.from(w)
                 .map((ch) => {
                   const cStart = Math.min(charIdx++, 40) * 22;
                   const cEnd = cStart + 180;
-                  return `{\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${wTargetCol}\\3c${wTargetCol}\\blur0.2)}${escapeAssText(ch)}`;
+                  if (osIsBox) {
+                    return `{\\1a&HFF&\\1c${osCrimsonHex}\\t(${cStart},${cEnd},\\1a&H00&\\1c${wTargetCol})}${escapeAssText(ch)}`;
+                  }
+                  const start3c = osAePalette ? "\\3c&H3B3BFF&" : osOutlineTag;
+                  const end3c = osAePalette ? `\\3c${wTargetCol}` : osOutlineTag;
+                  return `{\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&${start3c}\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${wTargetCol}${end3c}\\blur0.2)}${escapeAssText(ch)}`;
                 })
                 .join("");
             })
@@ -2649,8 +2225,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .map((w, wi) => {
               const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
               const isCrimson = onScreenTextStyle === "ae-ember-red" || wi >= splitIdx;
-              const colTag = isCrimson ? "\\1c&H3B3BFF&\\3c&H3B3BFF&" : "\\1c&HFFFFFF&\\3c&HFFFFFF&";
-              return `{${colTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 165},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
+              const targetCol = isCrimson ? osCrimsonHex : osFinalHex;
+              if (osIsBox) {
+                return `{\\1c${targetCol}\\1a&HFF&\\t(${stepMs},${stepMs + 165},\\1a&H00&)}${escapeAssText(w)}`;
+              }
+              const borderCol = osAePalette ? `\\3c${targetCol}` : osOutlineTag;
+              return `{\\1c${targetCol}${borderCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 165},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
             })
             .join(" ");
       } else if (onScreenTextAnimation === "ae-word-blur") {
@@ -2664,12 +2244,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             .map((w, wi) => {
               const stepMs = Math.round((wi / Math.max(1, osWords.length)) * revealTotalMs);
               const isCrimson = onScreenTextStyle === "ae-ember-red" || wi >= splitIdx;
-              const colTag = isCrimson ? "\\1c&H3B3BFF&\\3c&H3B3BFF&" : "\\1c&HFFFFFF&\\3c&HFFFFFF&";
-              return `{${colTag}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 150},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
+              const targetCol = isCrimson ? osCrimsonHex : osFinalHex;
+              if (osIsBox) {
+                return `{\\1c${targetCol}\\1a&HFF&\\t(${stepMs},${stepMs + 150},\\1a&H00&)}${escapeAssText(w)}`;
+              }
+              const borderCol = osAePalette ? `\\3c${targetCol}` : osOutlineTag;
+              return `{\\1c${targetCol}${borderCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${stepMs},${stepMs + 150},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(w)}`;
             })
             .join(" ");
       } else if (onScreenTextAnimation === "ae-glow-drift") {
-        osFormatted = `${osPosTag}{\\fad(280,140)\\fscx97\\fscy97\\blur5.5\\t(0,360,0.4,\\fscx100\\fscy100\\blur0.2)}${osFormatted}`;
+        osFormatted = osIsBox
+          ? `${osPosTag}{\\fad(280,140)\\fscx97\\fscy97\\t(0,360,0.4,\\fscx100\\fscy100)}${osFormatted}`
+          : `${osPosTag}{\\fad(280,140)\\fscx97\\fscy97\\blur5.5\\t(0,360,0.4,\\fscx100\\fscy100\\blur0.2)}${osFormatted}`;
       } else if (onScreenTextAnimation === "typewriter") {
         const osWords = cleanText.split(/\s+/).filter(Boolean);
         const revealTotalMs = Math.min(1600, Math.round(osSpan * 450));
@@ -2802,7 +2388,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return { color: "&H00FFFFFF", italic: false };
   };
 
-  if (style !== "none") {
+  if (style !== "none" || animation === "neon-outline") {
     let lastSingleWordEnd = 0;
     const reactionPalette = ["&H005EE522", "&H004444EF", "&H0015CCFA", "&H00F8BD38"];
     let beatPaletteIdx = 0;
@@ -2814,6 +2400,180 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const relEnd = Math.min(clipEnd - clipStart, adjEnd - clipStart);
       const beatDurSec = relEnd - relStart;
       if (beatDurSec < 0.06) continue;
+
+      if (animation === "neon-outline") {
+        const neonCfg = resolveNeonOutlineConfig(neonOutlineConfig);
+        const { line1, line2 } = splitBeatIntoTwoLines(beat);
+        if (!line1 && !line2) continue;
+
+        const metrics = computeNeonOutlineMetrics({
+          width: outW,
+          height: outH,
+          cfg: neonCfg,
+          captionSize: size,
+          line1,
+          line2,
+        });
+
+        const rawBeatDur = Math.max(0.2, adjEnd - adjStart);
+        const tl = getNeonOutlineTimeline(rawBeatDur, neonCfg);
+        const clipOffsetIntoBeat = Math.max(0, clipStart - adjStart);
+        const dialogueStart = Math.max(0, relStart);
+        const dialogueEnd = Math.min(
+          Math.max(0.05, clipEnd - clipStart),
+          relStart + Math.max(0.05, tl.eEnd - clipOffsetIntoBeat)
+        );
+        if (dialogueEnd - dialogueStart < 0.04) continue;
+
+        const groupCenterY =
+          position === "top"
+            ? Math.round(outH * 0.12 + metrics.totalHeight / 2)
+            : position === "bottom"
+            ? Math.round(outH - outH * 0.12 - metrics.totalHeight / 2)
+            : customSplitY ?? Math.round(outH / 2);
+
+        const topY = groupCenterY - metrics.totalHeight / 2;
+        const y1 = Math.round(topY + metrics.l1BlockHeight / 2);
+        const y2 = Math.round(
+          topY +
+            metrics.l1BlockHeight +
+            (metrics.l1BlockHeight > 0 && metrics.l2BlockHeight > 0 ? metrics.lineSpacingPx : 0) +
+            metrics.l2BlockHeight / 2
+        );
+
+        const toAssColorTag = (hex: string) => `${hexToAssBgr(hex, 0).replace(/^&H00/, "&H")}&`;
+        const alphaByteHex = (op01: number) =>
+          Math.max(0, Math.min(255, Math.round((1 - op01) * 255)))
+            .toString(16)
+            .padStart(2, "0")
+            .toUpperCase();
+
+        const boldTag = neonCfg.fontWeight === "medium" ? 0 : 1;
+        const c1Ass = toAssColorTag(neonCfg.textColor);
+        const c2Ass = toAssColorTag(neonCfg.outlineColor);
+
+        const emitNeonAssLine = (params: {
+          subLines: string[];
+          yPos: number;
+          fontPx: number;
+          letterPx: number;
+          isSolid: boolean;
+          colorAss: string;
+          phaseStartSec: number;
+          phaseEndSec: number;
+        }) => {
+          const { subLines, yPos, fontPx, letterPx, isSolid, colorAss, phaseStartSec, phaseEndSec } =
+            params;
+          if (subLines.length === 0) return;
+
+          const allChars = Array.from(subLines.join(""));
+          const nChars = Math.max(1, allChars.length);
+          const phaseSpan = Math.max(0.05, phaseEndSec - phaseStartSec);
+
+          const buildCharTimedText = (isGlowLayer: boolean): string => {
+            let charIdx = 0;
+            const glowPrimaryOp = clamp(0.32 * neonCfg.glowIntensity, 0.05, 0.72);
+            const glowBorderOp = clamp(
+              (isSolid ? 0.38 : 0.48) * neonCfg.glowIntensity,
+              0.06,
+              0.85
+            );
+            const glow1aHex = alphaByteHex(glowPrimaryOp);
+            const glow3aHex = alphaByteHex(glowBorderOp);
+
+            return subLines
+              .map((sub) =>
+                Array.from(sub)
+                  .map((ch) => {
+                    const idx = charIdx++;
+                    const startFrac = neonCfg.progressiveReveal ? (idx / nChars) * 0.68 : 0;
+                    const endFrac = neonCfg.progressiveReveal ? startFrac + 0.34 : 1.0;
+
+                    const cStartMs = Math.max(
+                      0,
+                      Math.round((phaseStartSec + startFrac * phaseSpan - clipOffsetIntoBeat) * 1000)
+                    );
+                    const cEndMs = Math.max(
+                      cStartMs + 25,
+                      Math.round((phaseStartSec + endFrac * phaseSpan - clipOffsetIntoBeat) * 1000)
+                    );
+                    const exitStartMs = Math.max(
+                      cEndMs + 10,
+                      Math.round((tl.eStart - clipOffsetIntoBeat) * 1000)
+                    );
+                    const exitEndMs = Math.max(
+                      exitStartMs + 40,
+                      Math.round((tl.eEnd - clipOffsetIntoBeat) * 1000)
+                    );
+
+                    const escapedCh = escapeAssText(ch);
+                    if (isGlowLayer) {
+                      if (isSolid) {
+                        return `{\\1a&HFF&\\3a&HFF&\\t(${cStartMs},${cEndMs},\\1a&H${glow1aHex}&\\3a&H${glow3aHex}&)\\t(${exitStartMs},${exitEndMs},\\1a&HFF&\\3a&HFF&)}${escapedCh}`;
+                      }
+                      // Hollow glow: keep interior strictly transparent (\1a&HFF&)
+                      return `{\\1a&HFF&\\3a&HFF&\\t(${cStartMs},${cEndMs},\\3a&H${glow3aHex}&)\\t(${exitStartMs},${exitEndMs},\\3a&HFF&)}${escapedCh}`;
+                    }
+
+                    if (isSolid) {
+                      return `{\\1a&HFF&\\t(${cStartMs},${cEndMs},\\1a&H00&)\\t(${exitStartMs},${exitEndMs},\\1a&HFF&)}${escapedCh}`;
+                    }
+                    // Hollow core stroke: interior strictly transparent (\1a&HFF&)
+                    return `{\\1a&HFF&\\3a&HFF&\\t(${cStartMs},${cEndMs},\\3a&H00&)\\t(${exitStartMs},${exitEndMs},\\3a&HFF&)}${escapedCh}`;
+                  })
+                  .join("")
+              )
+              .join("\\N");
+          };
+
+          const baseTags = `\\an5\\q2\\pos(${centerX},${yPos})\\fn${neonCfg.fontFamily}\\b${boldTag}\\fs${fontPx.toFixed(1)}\\fsp${letterPx.toFixed(2)}\\1c${colorAss}\\3c${colorAss}\\shad0`;
+          const hasGlow =
+            neonCfg.neonGlow && neonCfg.glowIntensity > 0.01 && metrics.glowRadiusPx > 0.1;
+
+          if (hasGlow) {
+            const glowBord = isSolid
+              ? Math.max(2.0, metrics.glowRadiusPx * 0.42)
+              : Math.max(metrics.strokePx + 1.4, metrics.strokePx + metrics.glowRadiusPx * 0.28);
+            const glowBlur = Math.max(2.0, Math.min(24.0, metrics.glowRadiusPx * 0.85));
+            lines.push(
+              `Dialogue: 0,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${baseTags}\\bord${glowBord.toFixed(2)}\\blur${glowBlur.toFixed(1)}}${buildCharTimedText(true)}`
+            );
+          }
+
+          const mainBord = isSolid ? 0 : metrics.strokePx;
+          lines.push(
+            `Dialogue: ${hasGlow ? 1 : 0},${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${baseTags}\\bord${mainBord.toFixed(2)}}${buildCharTimedText(false)}`
+          );
+        };
+
+        if (metrics.l1Lines.length > 0) {
+          emitNeonAssLine({
+            subLines: metrics.l1Lines,
+            yPos: y1,
+            fontPx: metrics.l1FontPx,
+            letterPx: metrics.l1LetterSpacingPx,
+            isSolid: neonCfg.solidFirstLine,
+            colorAss: c1Ass,
+            phaseStartSec: tl.bStart,
+            phaseEndSec: tl.bEnd,
+          });
+        }
+
+        if (metrics.l2Lines.length > 0) {
+          emitNeonAssLine({
+            subLines: metrics.l2Lines,
+            yPos: y2,
+            fontPx: metrics.l2FontPx,
+            letterPx: metrics.l2LetterSpacingPx,
+            isSolid: !neonCfg.outlinedSecondLine,
+            colorAss: c2Ass,
+            phaseStartSec: tl.cStart,
+            phaseEndSec: tl.cEnd,
+          });
+        }
+
+        continue;
+      }
 
       const curBeatIdx = beatPaletteIdx++;
       const beatHighlightAss =
@@ -2839,6 +2599,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const emphasisLower = beat.emphasisWord?.trim().toLowerCase();
       const isSpeedStyle = style === "speed-viral";
 
+      const capIsBox = borderStyle === 3;
+      const capBaseHex = `${primaryColor.replace(/^&H00/, "&H")}&`;
+      const capCrimsonHex = style === "clean" ? "&H1C1CE6&" : "&H3B3BFF&";
+      const capOutlineTag = capAePalette || capIsBox ? "" : `\\3c${outlineColor}&`;
+
       if (mode === "single-word") {
         for (let i = 0; i < wordTimings.length; i++) {
           const wt = wordTimings[i];
@@ -2860,7 +2625,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           const italicTag = speedMeta?.italic ? "\\i1" : "";
           let formattedWord = escapeAssText(wt.text);
           if (speedMeta || isEmph) {
-            formattedWord = `{${italicTag}\\c${wordTargetColor}&}${formattedWord}{\\r}`;
+            formattedWord = `{${italicTag}\\c${wordTargetColor}&}${formattedWord}{\\c${primaryColor}&\\i0}`;
           }
           if (animation === "word-pop" || animation === "pop" || animation === "bounce" || animation === "word-pill") {
             const pillCol = animation === "word-pill" ? wordTargetColor : "";
@@ -2873,14 +2638,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
           } else if (animation === "focus-blur") {
             formattedWord = `{${italicTag}\\blur6\\alpha&H88&\\t(0,85,\\blur0\\alpha&H00&\\c${wordTargetColor}&)}${escapeAssText(wt.text)}`;
           } else if (animation === "glow-sweep" || animation === "glow") {
-            formattedWord = `{${italicTag}\\c${wordTargetColor}&\\3c${wordTargetColor}&\\blur3\\t(0,90,\\blur1\\fscx106\\fscy106)\\t(90,150,\\fscx100\\fscy100\\3c${outlineColor}&\\blur0)}${escapeAssText(wt.text)}`;
+            formattedWord = capIsBox
+              ? `{${italicTag}\\c${wordTargetColor}&\\fscx100\\fscy100\\t(0,90,\\fscx106\\fscy106)\\t(90,150,\\fscx100\\fscy100)}${escapeAssText(wt.text)}`
+              : `{${italicTag}\\c${wordTargetColor}&\\3c${wordTargetColor}&\\blur3\\t(0,90,\\blur1\\fscx106\\fscy106)\\t(90,150,\\fscx100\\fscy100\\3c${outlineColor}&\\blur0)}${escapeAssText(wt.text)}`;
           } else if (animation === "flip-in") {
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fscy45\\alpha&HAA&\\t(0,75,\\fscy108\\alpha&H00&)\\t(75,135,\\fscy100)}${escapeAssText(wt.text)}`;
           } else if (animation === "slide-up") {
             const yOffset = Math.round(20 * scaleFactor);
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\an${alignment}\\fad(40,20)\\move(${centerX},${targetY + yOffset},${centerX},${targetY},0,95)}${escapeAssText(wt.text)}`;
           } else if (animation === "karaoke") {
-            formattedWord = `{${italicTag}\\c${wordTargetColor}&}${escapeAssText(wt.text)}{\\r}`;
+            formattedWord = `{${italicTag}\\c${wordTargetColor}&}${escapeAssText(wt.text)}`;
           } else if (animation === "typewriter") {
             formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(35,0)}${escapeAssText(wt.text)}`;
           } else if (animation === "fade-in") {
@@ -2891,12 +2658,17 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
               speedMeta?.color
                 ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
                 : style === "ae-ember-red" || isEmph
-                ? "&H3B3BFF&"
-                : "&HFFFFFF&";
+                ? capCrimsonHex
+                : capBaseHex;
             formattedWord = chars
               .map((ch, ci) => {
                 const cStart = Math.min(ci, 24) * 22;
-                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5\\t(${cStart},${cStart + 150},\\1a&H00&\\3a&H00&\\1c${targetCol}\\3c${targetCol}\\blur0.2)}${escapeAssText(ch)}`;
+                if (capIsBox) {
+                  return `{${italicTag}\\1a&HFF&\\1c${capCrimsonHex}\\t(${cStart},${cStart + 150},\\1a&H00&\\1c${targetCol})}${escapeAssText(ch)}`;
+                }
+                const start3c = capAePalette ? "\\3c&H3B3BFF&" : capOutlineTag;
+                const end3c = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&${start3c}\\blur5\\t(${cStart},${cStart + 150},\\1a&H00&\\3a&H00&\\1c${targetCol}${end3c}\\blur0.2)}${escapeAssText(ch)}`;
               })
               .join("");
           } else if (animation === "ae-crimson-split") {
@@ -2904,19 +2676,31 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
               speedMeta?.color
                 ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
                 : style === "ae-ember-red" || isEmph || i % 2 === 1
-                ? "&H3B3BFF&"
-                : "&HFFFFFF&";
-            formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}\\3c${targetCol}\\blur6\\t(0,145,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+                ? capCrimsonHex
+                : capBaseHex;
+            if (capIsBox) {
+              formattedWord = `{${italicTag}\\1c${targetCol}\\1a&HFF&\\t(0,145,\\1a&H00&)}${escapeAssText(wt.text)}`;
+            } else {
+              const borderCol = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+              formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}${borderCol}\\blur6\\t(0,145,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+            }
           } else if (animation === "ae-word-blur") {
             const targetCol =
               speedMeta?.color
                 ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
                 : style === "ae-ember-red" || isEmph
-                ? "&H3B3BFF&"
-                : "&HFFFFFF&";
-            formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}\\3c${targetCol}\\blur6\\t(0,135,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+                ? capCrimsonHex
+                : capBaseHex;
+            if (capIsBox) {
+              formattedWord = `{${italicTag}\\1c${targetCol}\\1a&HFF&\\t(0,135,\\1a&H00&)}${escapeAssText(wt.text)}`;
+            } else {
+              const borderCol = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+              formattedWord = `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c${targetCol}${borderCol}\\blur6\\t(0,135,\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+            }
           } else if (animation === "ae-glow-drift") {
-            formattedWord = `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\blur5\\t(0,220,0.4,\\fscx100\\fscy100\\blur0.2)}${escapeAssText(wt.text)}`;
+            formattedWord = capIsBox
+              ? `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\t(0,220,0.4,\\fscx100\\fscy100)}${escapeAssText(wt.text)}`
+              : `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\blur5\\t(0,220,0.4,\\fscx100\\fscy100\\blur0.2)}${escapeAssText(wt.text)}`;
           }
           const singleWordSplitPrefix =
             customSplitY !== null && animation !== "slide-up"
@@ -2924,7 +2708,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
               : "";
           const emitWordGlow =
             Boolean(capAePalette) ||
-            (style !== "clean" &&
+            (!capIsBox &&
               (animation === "ae-ember-type" ||
                 animation === "ae-crimson-split" ||
                 animation === "ae-word-blur" ||
@@ -3019,6 +2803,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const wDurMs = Math.max(60, Math.round((wt.end - wt.start) * 1000));
             const wSnapMs = wStartMs + Math.min(55, Math.max(20, Math.floor(wDurMs * 0.4)));
             const wEndMs = wStartMs + wDurMs;
+            if (capIsBox) {
+              return `{${italicTag}\\t(${wStartMs},${wSnapMs},\\fscx108\\fscy108\\c${restColor}&)\\t(${wSnapMs},${wEndMs},\\fscx100\\fscy100\\c${restColor}&)}${escapeAssText(wt.text)}`;
+            }
             return `{${italicTag}\\t(${wStartMs},${wSnapMs},\\fscx108\\fscy108\\c${restColor}&\\3c${restColor}&\\blur3)\\t(${wSnapMs},${wEndMs},\\fscx100\\fscy100\\c${restColor}&\\3c${outlineColor}&\\blur0)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
@@ -3098,15 +2885,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const targetCol = speedMeta
               ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
               : style === "ae-ember-red" || isCrimsonClause || isEmph
-              ? "&H3B3BFF&"
-              : "&HFFFFFF&";
+              ? capCrimsonHex
+              : capBaseHex;
             const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
             const chars = Array.from(wt.text);
             return chars
               .map((ch) => {
                 const cStart = Math.min(charIdx++, 42) * 22;
                 const cEnd = cStart + 170;
-                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&\\3c&H3B3BFF&\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${targetCol}\\3c${targetCol}\\blur0.2)}${escapeAssText(ch)}`;
+                if (capIsBox) {
+                  return `{${italicTag}\\1a&HFF&\\1c${capCrimsonHex}\\t(${cStart},${cEnd},\\1a&H00&\\1c${targetCol})}${escapeAssText(ch)}`;
+                }
+                const start3c = capAePalette ? "\\3c&H3B3BFF&" : capOutlineTag;
+                const end3c = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+                return `{${italicTag}\\1a&HFF&\\3a&HFF&\\1c&H3B3BFF&${start3c}\\blur5.5\\t(${cStart},${cEnd},\\1a&H00&\\3a&H00&\\1c${targetCol}${end3c}\\blur0.2)}${escapeAssText(ch)}`;
               })
               .join("");
           })
@@ -3126,12 +2918,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const targetCol = speedMeta
               ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
               : isCrimson
-              ? "&H3B3BFF&"
-              : "&HFFFFFF&";
+              ? capCrimsonHex
+              : capBaseHex;
             const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
             const wStartMs = Math.max(0, Math.round((wt.start - effectiveRelStart) * 1000));
             const wRevealMs = wStartMs + 165;
-            return `{${italicTag}\\1c${targetCol}\\3c${targetCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+            if (capIsBox) {
+              return `{${italicTag}\\1c${targetCol}\\1a&HFF&\\t(${wStartMs},${wRevealMs},\\1a&H00&)}${escapeAssText(wt.text)}`;
+            }
+            const borderCol = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+            return `{${italicTag}\\1c${targetCol}${borderCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
       } else if (animation === "ae-word-blur") {
@@ -3152,12 +2948,16 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             const targetCol = speedMeta
               ? `${speedMeta.color.replace(/^&H00/, "&H")}&`
               : isCrimson
-              ? "&H3B3BFF&"
-              : "&HFFFFFF&";
+              ? capCrimsonHex
+              : capBaseHex;
             const italicTag = speedMeta?.italic ? "\\i1" : "\\i0";
             const wStartMs = Math.max(0, Math.round((wt.start - effectiveRelStart) * 1000));
             const wRevealMs = wStartMs + 150;
-            return `{${italicTag}\\1c${targetCol}\\3c${targetCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
+            if (capIsBox) {
+              return `{${italicTag}\\1c${targetCol}\\1a&HFF&\\t(${wStartMs},${wRevealMs},\\1a&H00&)}${escapeAssText(wt.text)}`;
+            }
+            const borderCol = capAePalette ? `\\3c${targetCol}` : capOutlineTag;
+            return `{${italicTag}\\1c${targetCol}${borderCol}\\1a&HFF&\\3a&HFF&\\blur6\\t(${wStartMs},${wRevealMs},\\1a&H00&\\3a&H00&\\blur0.2)}${escapeAssText(wt.text)}`;
           })
           .join(" ");
       } else {
@@ -3189,21 +2989,25 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             })
             .join(" ");
         } else {
-          formatted = escapeAssText(rawText);
-          if (beat.emphasisWord && beat.emphasisWord.trim().length > 0) {
-            const targetWord =
-              style === "hormozi" || style === "reaction-pop" || style === "neon"
-                ? beat.emphasisWord.trim().toUpperCase()
-                : beat.emphasisWord.trim();
-            const escapedTarget = targetWord.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-            const regex = new RegExp(`(${escapedTarget})`, "i");
-            formatted = formatted.replace(regex, `{\\c${beatHighlightAss}&}$1{\\r}`);
+          if (emphasisLower) {
+            formatted = wordTimings
+              .map((wt) => {
+                const cleanW = wt.text.replace(/[^a-z0-9']/gi, "").toLowerCase();
+                const isEmph = cleanW === emphasisLower || wt.text.toLowerCase().includes(emphasisLower);
+                const escapedW = escapeAssText(wt.text);
+                return isEmph ? `{\\c${beatHighlightAss}&}${escapedW}{\\c${primaryColor}&}` : escapedW;
+              })
+              .join(" ");
+          } else {
+            formatted = escapeAssText(rawText);
           }
         }
         if (animation === "pop") {
           formatted = `{\\fscx76\\fscy76\\fad(60,60)\\t(0,95,\\fscx108\\fscy108)\\t(95,175,\\fscx100\\fscy100)}${formatted}`;
         } else if (animation === "glow") {
-          formatted = `{\\fad(90,70)\\blur3\\t(0,220,\\blur0\\3c${highlightAss}&)}${formatted}`;
+          formatted = capIsBox
+            ? `{\\fad(90,70)\\fscx96\\fscy96\\t(0,180,\\fscx100\\fscy100)}${formatted}`
+            : `{\\fad(90,70)\\blur3\\t(0,220,\\blur0\\3c${highlightAss}&)}${formatted}`;
         } else if (animation === "zoom-slam") {
           formatted = `{\\fscx142\\fscy142\\blur4\\alpha&H99&\\t(0,95,\\fscx95\\fscy95\\blur0\\alpha&H00&)\\t(95,165,\\fscx100\\fscy100)}${formatted}`;
         } else if (animation === "blur-slam") {
@@ -3216,7 +3020,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         } else if (animation === "fade-in") {
           formatted = `{\\fad(260,120)}${formatted}`;
         } else if (animation === "ae-glow-drift") {
-          formatted = `{\\fad(260,120)\\fscx97\\fscy97\\blur5.5\\t(0,320,0.4,\\fscx100\\fscy100\\blur0.2)}${formatted}`;
+          formatted = capIsBox
+            ? `{\\fad(260,120)\\fscx97\\fscy97\\t(0,320,0.4,\\fscx100\\fscy100)}${formatted}`
+            : `{\\fad(260,120)\\fscx97\\fscy97\\blur5.5\\t(0,320,0.4,\\fscx100\\fscy100\\blur0.2)}${formatted}`;
         }
       }
 
@@ -3227,7 +3033,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       const finalFormatted = formatted;
       const emitPhraseGlow =
         Boolean(capAePalette) ||
-        (style !== "clean" &&
+        (!capIsBox &&
           (animation === "ae-ember-type" ||
             animation === "ae-crimson-split" ||
             animation === "ae-word-blur" ||
@@ -3264,7 +3070,7 @@ function computeFillCropFilter(
   outW: number,
   outH: number,
   focusX: number,
-  scaleFlags = "bilinear"
+  scaleFlags = "bicubic"
 ) {
   const srcRatio = srcW / srcH;
   const outRatio = outW / outH;
@@ -3272,28 +3078,28 @@ function computeFillCropFilter(
     const scaledW = Math.max(outW, even((srcW * outH) / srcH));
     const maxCropX = Math.max(0, scaledW - outW);
     const cropX = Math.round(maxCropX * clamp(focusX, 0, 1));
-    return `scale=${scaledW}:${outH}:flags=${scaleFlags},crop=${outW}:${outH}:${cropX}:0,setsar=1`;
+    return `scale=${scaledW}:${outH}:flags=${scaleFlags}:in_color_matrix=auto:out_color_matrix=bt709,crop=${outW}:${outH}:${cropX}:0,setsar=1`;
   } else {
     const scaledH = Math.max(outH, even((srcH * outW) / srcW));
     const maxCropY = Math.max(0, scaledH - outH);
     const cropY = Math.round(maxCropY * 0.35);
-    return `scale=${outW}:${scaledH}:flags=${scaleFlags},crop=${outW}:${outH}:0:${cropY},setsar=1`;
+    return `scale=${outW}:${scaledH}:flags=${scaleFlags}:in_color_matrix=auto:out_color_matrix=bt709,crop=${outW}:${outH}:0:${cropY},setsar=1`;
   }
 }
 
 function computeFitOverlayFilter(srcW: number, srcH: number, outW: number, outH: number) {
   const bgW = Math.max(64, even(outW / 4));
   const bgH = Math.max(64, even(outH / 4));
-  const bgFilter = `${computeFillCropFilter(srcW, srcH, bgW, bgH, 0.5, "fast_bilinear")},boxblur=6:2,scale=${outW}:${outH}:flags=fast_bilinear`;
+  const bgFilter = `${computeFillCropFilter(srcW, srcH, bgW, bgH, 0.5, "fast_bilinear")},boxblur=6:2,scale=${outW}:${outH}:flags=fast_bilinear:out_color_matrix=bt709`;
   const srcRatio = srcW / srcH;
   const outRatio = outW / outH;
   let fgScale: string;
   if (srcRatio > outRatio) {
     const fgH = Math.min(outH, even(outW / srcRatio));
-    fgScale = `scale=${outW}:${fgH}:flags=bilinear,setsar=1`;
+    fgScale = `scale=${outW}:${fgH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,setsar=1`;
   } else {
     const fgW = Math.min(outW, even(outH * srcRatio));
-    fgScale = `scale=${fgW}:${outH}:flags=bilinear,setsar=1`;
+    fgScale = `scale=${fgW}:${outH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,setsar=1`;
   }
   return { bgFilter, fgScale };
 }
@@ -3316,7 +3122,7 @@ function computeRegionCropFilter(
   const cy = clamp(Number(region.y ?? 0.5), 0, 1) * srcH;
   const cropX = Math.round(clamp(cx - cropW / 2, 0, Math.max(0, srcW - cropW)));
   const cropY = Math.round(clamp(cy - cropH / 2, 0, Math.max(0, srcH - cropH)));
-  return `crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${paneW}:${paneH}:flags=bilinear,setsar=1`;
+  return `crop=${cropW}:${cropH}:${cropX}:${cropY},scale=${paneW}:${paneH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,setsar=1`;
 }
 
 function computePulseTimestamps(captions: CaptionBeat[], clipStart: number, clipEnd: number): number[] {
@@ -3338,6 +3144,103 @@ function computePulseTimestamps(captions: CaptionBeat[], clipStart: number, clip
     }
   }
   return times;
+}
+
+type Mat3 = [
+  [number, number, number],
+  [number, number, number],
+  [number, number, number],
+];
+
+function mulMat3(a: Mat3, b: Mat3): Mat3 {
+  const out: Mat3 = [
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+  ];
+  for (let i = 0; i < 3; i++) {
+    for (let j = 0; j < 3; j++) {
+      out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    }
+  }
+  return out;
+}
+
+function cssSaturateMat(s: number): Mat3 {
+  return [
+    [0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s],
+    [0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s],
+    [0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s],
+  ];
+}
+
+function cssSepiaMat(p: number): Mat3 {
+  return [
+    [1 - 0.607 * p, 0.769 * p, 0.189 * p],
+    [0.349 * p, 1 - 0.314 * p, 0.168 * p],
+    [0.272 * p, 0.534 * p, 1 - 0.869 * p],
+  ];
+}
+
+function cssHueRotateMat(deg: number): Mat3 {
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return [
+    [0.213 + cos * 0.787 - sin * 0.213, 0.715 - cos * 0.715 - sin * 0.715, 0.072 - cos * 0.072 + sin * 0.928],
+    [0.213 - cos * 0.213 + sin * 0.143, 0.715 + cos * 0.285 + sin * 0.140, 0.072 - cos * 0.072 - sin * 0.283],
+    [0.213 - cos * 0.213 - sin * 0.787, 0.715 - cos * 0.715 + sin * 0.715, 0.072 + cos * 0.928 + sin * 0.072],
+  ];
+}
+
+function buildCssRgbStageFilters(
+  opts: {
+    contrast: number;
+    brightness: number;
+    saturate: number;
+    sepia: number;
+    hueRotateDeg: number;
+    enableExpr?: string;
+  }
+): string[] {
+  const { contrast, brightness, saturate, sepia, hueRotateDeg, enableExpr } = opts;
+  const parts: string[] = [];
+  const enableSuffix = enableExpr ? `:enable='${enableExpr}'` : "";
+
+  if (Math.abs(contrast - 1) > 0.001 || Math.abs(brightness - 1) > 0.001) {
+    // Exact CSS contrast(C) followed by multiplicative brightness(B) in 8-bit RGB
+    const slope = (contrast * brightness).toFixed(5);
+    const offset = (255 * brightness * 0.5 * (1 - contrast)).toFixed(3);
+    const expr = `'clip(val*${slope}+(${offset}),0,255)'`;
+    parts.push(`lutrgb=r=${expr}:g=${expr}:b=${expr}${enableSuffix}`);
+  }
+
+  let mat: Mat3 = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  let hasMatrix = false;
+  if (Math.abs(saturate - 1) > 0.001) {
+    mat = mulMat3(cssSaturateMat(saturate), mat);
+    hasMatrix = true;
+  }
+  if (Math.abs(sepia) > 0.001) {
+    mat = mulMat3(cssSepiaMat(sepia), mat);
+    hasMatrix = true;
+  }
+  if (Math.abs(hueRotateDeg) > 0.01) {
+    mat = mulMat3(cssHueRotateMat(hueRotateDeg), mat);
+    hasMatrix = true;
+  }
+
+  if (hasMatrix) {
+    const c = (v: number) => clamp(v, -2, 2).toFixed(4);
+    parts.push(
+      `colorchannelmixer=rr=${c(mat[0][0])}:rg=${c(mat[0][1])}:rb=${c(mat[0][2])}:gr=${c(mat[1][0])}:gg=${c(mat[1][1])}:gb=${c(mat[1][2])}:br=${c(mat[2][0])}:bg=${c(mat[2][1])}:bb=${c(mat[2][2])}${enableSuffix}`
+    );
+  }
+  return parts;
 }
 
 function buildViralFxFilters(opts: {
@@ -3378,45 +3281,13 @@ function buildViralFxFilters(opts: {
     pulseTimes,
   } = opts;
 
-  let gradeUnsharpLuma = 0;
-  if (colorGrade === "speed-crisp") {
-    filters.push("eq=contrast=1.20:saturation=1.32:brightness=0.02:gamma=0.97");
-    gradeUnsharpLuma = 1.15;
-  } else if (colorGrade === "viral-hdr") {
-    filters.push("eq=contrast=1.10:saturation=1.35:brightness=0.02");
-    gradeUnsharpLuma = 0.7;
-  } else if (colorGrade === "crisp-punch") {
-    filters.push("eq=contrast=1.18:saturation=1.24:brightness=0.01");
-    gradeUnsharpLuma = 0.95;
-  } else if (colorGrade === "cinematic") {
-    filters.push("eq=contrast=1.14:saturation=0.88:brightness=-0.02,colorbalance=bs=0.04:gs=-0.01:rs=-0.02");
-  } else if (colorGrade === "warm-glow") {
-    filters.push("eq=contrast=1.08:saturation=1.22:brightness=0.02,colorbalance=rs=0.06:gs=0.02:bs=-0.05");
-  } else if (colorGrade === "cool-neon") {
-    filters.push("eq=contrast=1.15:saturation=1.28:brightness=0.0,colorbalance=rs=-0.05:gs=0.01:bs=0.07");
-  } else if (colorGrade === "high-contrast") {
-    filters.push("eq=contrast=1.28:saturation=0.58:brightness=-0.02");
-  }
+  const hasEndingFx = endingEffect !== "none" && clipDur >= 2.2;
+  const fxStartStr = (clipDur - 1.8).toFixed(2);
+  const normalEnableExpr = hasEndingFx ? `lt(t\\,${fxStartStr})` : undefined;
 
-  const safeBright = clamp(Number(ccBrightness) || 0, -40, 40);
-  const safeContrast = clamp(Number(ccContrast) || 0, -40, 40);
-  const safeSat = clamp(Number(ccSaturation) || 0, -60, 60);
-  if (safeBright !== 0 || safeContrast !== 0 || safeSat !== 0) {
-    const bVal = (safeBright / 200).toFixed(3);
-    const cVal = (1 + safeContrast / 100).toFixed(3);
-    const sVal = Math.max(0, 1 + safeSat / 100).toFixed(3);
-    filters.push(`eq=brightness=${bVal}:contrast=${cVal}:saturation=${sVal}`);
-  }
-
-  const safeSharp = clamp(Number(sharpness) || 0, 0, 100);
-  const sliderUnsharpLuma = safeSharp > 0 ? Math.max(0.15, (safeSharp / 100) * 1.65) : 0;
-  const combinedUnsharp = Math.min(2.2, Math.max(gradeUnsharpLuma, sliderUnsharpLuma + gradeUnsharpLuma * 0.35));
-  if (combinedUnsharp > 0) {
-    filters.push(`unsharp=3:3:${combinedUnsharp.toFixed(2)}:3:3:0.0`);
-  }
-
+  // Motion transforms run first on clean source geometry at native FPS (up to 60fps)
   if ((beatPulse || impactShake) && pulseTimes.length > 0) {
-    const safeFps = Math.round(clamp(fps || 30, 24, 30));
+    const safeFps = Math.round(clamp(fps || 30, 24, 60));
     const amp = Math.max(4, Math.round(outW * 0.009));
 
     if (!beatPulse && impactShake) {
@@ -3426,12 +3297,13 @@ function buildViralFxFilters(opts: {
       const padW = even(Math.round(outW * 1.04));
       const padH = even(Math.round(outH * 1.04));
       filters.push(
-        `scale=${padW}:${padH}:flags=bilinear,crop=w=${outW}:h=${outH}:x='(iw-${outW})/2+${amp}*min(1\\,${shakeActiveCrop})*sin(t*62)':y='(ih-${outH})/2+${amp}*min(1\\,${shakeActiveCrop})*cos(t*54)',setsar=1`
+        `scale=${padW}:${padH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,crop=w=${outW}:h=${outH}:x='(iw-${outW})/2+${amp}*min(1\\,${shakeActiveCrop})*sin(t*62)':y='(ih-${outH})/2+${amp}*min(1\\,${shakeActiveCrop})*cos(t*54)',setsar=1`
       );
     } else {
+      // Match ClipPlayer.tsx: peak around pt + 0.10, half-width 0.14
       const zTerms = beatPulse
         ? pulseTimes
-            .map((pt) => `0.08*max(0\\,1-abs(it-${pt})/0.16)`)
+            .map((pt) => `0.08*max(0\\,1-abs(it-${(pt + 0.1).toFixed(2)})/0.14)`)
             .join("+")
         : "";
       const zExpr = zTerms ? `min(1.16,1+${zTerms})` : "1.04";
@@ -3451,57 +3323,171 @@ function buildViralFxFilters(opts: {
     }
   }
 
-  const allFlashBoxes: Array<{ start: number; end: number; tint: string }> = [];
+  // Compute exact CSS-matching color grade + slider adjustments matching ClipPlayer.tsx
+  let presetC = 1;
+  let presetS = 1;
+  let presetB = 1;
+  let presetSepia = 0;
+  let presetHue = 0;
+  if (colorGrade === "speed-crisp") {
+    presetC = 1.2;
+    presetS = 1.32;
+    presetB = 1.02;
+  } else if (colorGrade === "viral-hdr") {
+    presetC = 1.1;
+    presetS = 1.35;
+    presetB = 1.02;
+  } else if (colorGrade === "crisp-punch") {
+    presetC = 1.18;
+    presetS = 1.24;
+    presetB = 1.01;
+  } else if (colorGrade === "cinematic") {
+    presetC = 1.14;
+    presetS = 0.88;
+    presetB = 0.98;
+  } else if (colorGrade === "warm-glow") {
+    presetC = 1.08;
+    presetS = 1.22;
+    presetB = 1.02;
+    presetSepia = 0.14;
+  } else if (colorGrade === "cool-neon") {
+    presetC = 1.15;
+    presetS = 1.28;
+    presetHue = -8;
+  } else if (colorGrade === "high-contrast") {
+    presetC = 1.28;
+    presetS = 0.58;
+    presetB = 0.98;
+  }
+
+  const safeBright = clamp(Number(ccBrightness) || 0, -40, 40);
+  const safeContrast = clamp(Number(ccContrast) || 0, -40, 40);
+  const safeSat = clamp(Number(ccSaturation) || 0, -60, 60);
+  const ccB = 1 + safeBright / 100;
+  const ccC = 1 + safeContrast / 100;
+  const ccS = Math.max(0, 1 + safeSat / 100);
+
+  const safeSharp = clamp(Number(sharpness) || 0, 0, 100);
+  const sharpC = safeSharp > 0 ? 1 + (safeSharp / 100) * 0.12 : 1;
+  const sharpS = safeSharp > 0 ? 1 + (safeSharp / 100) * 0.08 : 1;
+
+  const hasNormalRgbColor =
+    colorGrade !== "none" ||
+    safeBright !== 0 ||
+    safeContrast !== 0 ||
+    safeSat !== 0 ||
+    safeSharp > 0;
+
+  if (hasNormalRgbColor || hasEndingFx) {
+    // Convert once to RGB using exact BT.709 limited-range source matrix so CSS filter math matches browser pixel-for-pixel
+    filters.push("scale=in_color_matrix=auto:in_range=auto:flags=bicubic,format=rgb24");
+
+    if (hasNormalRgbColor) {
+      // Compose preset -> CC sliders -> sharpness clarity in CSS multiplicative order
+      const combinedContrast = presetC * ccC * sharpC;
+      const combinedBrightness = presetB * ccB;
+      const combinedSaturate = presetS * ccS * sharpS;
+      filters.push(
+        ...buildCssRgbStageFilters({
+          contrast: combinedContrast,
+          brightness: combinedBrightness,
+          saturate: combinedSaturate,
+          sepia: presetSepia,
+          hueRotateDeg: presetHue,
+          enableExpr: normalEnableExpr,
+        })
+      );
+    }
+
+    if (hasEndingFx) {
+      // Ending FX replaces normal grading with ClipPlayer's `saturate(0.18) contrast(1.22) brightness(0.82)`
+      filters.push(
+        ...buildCssRgbStageFilters({
+          contrast: 1.22,
+          brightness: 0.82,
+          saturate: 0.18,
+          sepia: 0,
+          hueRotateDeg: 0,
+          enableExpr: `gte(t\\,${fxStartStr})`,
+        })
+      );
+    }
+
+    filters.push("scale=out_color_matrix=bt709:out_range=tv:flags=bicubic,format=yuv420p");
+  }
+
+  // Apply gentle unsharp ONLY when user enables Sharpness slider (never artificially over-sharpen speed-crisp)
+  if (safeSharp > 0) {
+    const sliderUnsharpLuma = Math.min(0.85, (safeSharp / 100) * 0.75);
+    const sharpEnable = normalEnableExpr ? `:enable='${normalEnableExpr}'` : "";
+    filters.push(`unsharp=3:3:${sliderUnsharpLuma.toFixed(2)}:3:3:0.0${sharpEnable}`);
+  }
+
+  // Impact & SFX Flashes: time-decaying highlight boost (gamma < 1 keeps black=0!) + soft radial vignette/tint (no flat opaque veil)
+  const allFlashEvents: Array<{ start: number; end: number; color: "green" | "red" | "gold" }> = [];
   const flashCenters: number[] = [];
 
   if (impactFlash && pulseTimes.length > 0) {
     pulseTimes.forEach((pt, idx) => {
-      flashCenters.push(pt + 0.08);
-      const tint =
+      if (hasEndingFx && pt >= clipDur - 1.8) return;
+      flashCenters.push(pt + 0.04);
+      const col =
         impactFlashMode === "green"
-          ? "0x22C55E@0.30"
+          ? "green"
           : impactFlashMode === "red" || idx % 2 !== 0
-          ? "0xEF4444@0.32"
-          : "0xFFD447@0.22";
-      allFlashBoxes.push({ start: pt, end: pt + 0.22, tint });
+          ? "red"
+          : "gold";
+      allFlashEvents.push({ start: pt, end: pt + 0.24, color: col });
     });
   }
 
   for (const ev of sfxFlashEvents) {
     const start = Math.max(0, ev.time - 0.02);
-    const end = Math.min(clipDur, ev.time + 0.28);
+    const end = Math.min(hasEndingFx ? Math.max(0, clipDur - 1.8) : clipDur, ev.time + 0.26);
     if (end <= start) continue;
-    flashCenters.push(ev.time + 0.06);
-    allFlashBoxes.push({
-      start,
-      end,
-      tint: ev.color === "green" ? "0x22C55E@0.34" : "0xEF4444@0.35",
-    });
+    flashCenters.push(ev.time + 0.03);
+    allFlashEvents.push({ start, end, color: ev.color });
   }
 
   if (flashCenters.length > 0) {
     const flashTerms = flashCenters
       .slice(0, 16)
-      .map((ct) => `max(0\\,1-abs(t-${ct.toFixed(2)})/0.15)`)
+      .map((ct) => `max(0\\,1-abs(t-${ct.toFixed(2)})/0.14)`)
       .join("+");
     const flashEnv = `min(1\\,${flashTerms})`;
+    // Pure black stays pure black via gamma < 1 while midtones/highlights pop like CSS brightness(1.18) saturate(1.24)
     filters.push(
-      `eq=brightness='0.18*${flashEnv}':saturation='1+0.34*${flashEnv}':eval=frame`
+      `eq=gamma='1-0.18*${flashEnv}':saturation='1+0.24*${flashEnv}':eval=frame`
     );
-    for (const box of allFlashBoxes.slice(0, 16)) {
+    // Two-step decay matching CSS mix-blend-screen radial glow fade (strong burst first 0.09s, soft tail 0.15s)
+    for (const ev of allFlashEvents.slice(0, 16)) {
+      const mid = Math.min(ev.end, ev.start + 0.09);
+      const peakHex =
+        ev.color === "green"
+          ? "0x4ADE80@0.20"
+          : ev.color === "red"
+          ? "0xF87171@0.22"
+          : "0xFFD447@0.18";
+      const tailHex =
+        ev.color === "green"
+          ? "0x22C55E@0.09"
+          : ev.color === "red"
+          ? "0xEF4444@0.10"
+          : "0xF97316@0.08";
       filters.push(
-        `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${box.tint}:t=fill:enable='between(t,${box.start.toFixed(2)},${box.end.toFixed(2)})'`
+        `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${peakHex}:t=fill:enable='between(t,${ev.start.toFixed(2)},${mid.toFixed(2)})'`
       );
+      if (ev.end > mid + 0.02) {
+        filters.push(
+          `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${tailHex}:t=fill:enable='between(t,${mid.toFixed(2)},${ev.end.toFixed(2)})'`
+        );
+      }
     }
   }
 
-  if (endingEffect !== "none" && clipDur >= 2.2) {
-    const fxStart = (clipDur - 1.8).toFixed(2);
-    filters.push(
-      `eq=saturation='if(gte(t,${fxStart}),0.18,1)':contrast='if(gte(t,${fxStart}),1.22,1)':brightness='if(gte(t,${fxStart}),-0.10,0)':eval=frame`
-    );
-    const tintHex = endingEffect === "wasted" ? "0x2A0808@0.38" : "0x0A2A33@0.46";
-    filters.push(`drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${tintHex}:t=fill:enable='gte(t,${fxStart})'`);
+  if (hasEndingFx) {
+    const tintHex = endingEffect === "wasted" ? "0x2A0808@0.32" : "0x0A2A33@0.38";
+    filters.push(`drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${tintHex}:t=fill:enable='gte(t,${fxStartStr})'`);
   }
 
   return filters;
@@ -3547,7 +3533,7 @@ async function analyzeWithGeminiInner(
   },
   onStage?: (stage: string) => void
 ) {
-  const ai = getAiClient();
+  const ai = getAiClientOrNull();
   const projWorkDir = path.join(WORK_DIR, project.id);
   fs.mkdirSync(projWorkDir, { recursive: true });
 
@@ -3647,42 +3633,14 @@ async function analyzeWithGeminiInner(
       ]);
       const audioStat = fs.statSync(audioPath);
 
-      const preferOpenRouterHere = shouldPreferOpenRouter();
-      if (audioStat.size > 12 * 1024 * 1024 && (preferOpenRouterHere || !ai)) {
-        const leanAudioPath = path.join(projWorkDir, "analysis_audio_lean.mp3");
-        try {
-          await execFileAsync(FFMPEG_BIN, [
-            "-y",
-            "-i",
-            project.filePath,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-b:a",
-            "16k",
-            leanAudioPath,
-          ]);
-          if (fs.existsSync(leanAudioPath) && fs.statSync(leanAudioPath).size <= 12 * 1024 * 1024) {
-            fullAudioPart = {
-              inlineData: {
-                mimeType: "audio/mp3",
-                data: fs.readFileSync(leanAudioPath).toString("base64"),
-              },
-            };
-          }
-        } catch {
-          // ignore
-        }
-      } else if (audioStat.size > 0 && audioStat.size <= 12 * 1024 * 1024) {
+      if (audioStat.size > 0 && audioStat.size <= 12 * 1024 * 1024) {
         fullAudioPart = {
           inlineData: {
             mimeType: "audio/mp3",
             data: fs.readFileSync(audioPath).toString("base64"),
           },
         };
-      } else if (audioStat.size > 12 * 1024 * 1024 && ai && !preferOpenRouterHere) {
+      } else if (audioStat.size > 12 * 1024 * 1024 && ai) {
         const uploaded = await ai.files.upload({
           file: audioPath,
           config: { mimeType: "audio/mp3" },
@@ -3698,60 +3656,30 @@ async function analyzeWithGeminiInner(
         }
       }
 
-      const canUseDirectGeminiTx =
-        Boolean(fullAudioPart && ai) &&
-        getModelRouting().provider !== "openrouter" &&
-        !preferOpenRouterHere &&
-        Date.now() >= geminiQuotaCooldownUntil;
-      if (canUseDirectGeminiTx && fullAudioPart && ai) {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
-            const asrResp = await ai.models.generateContent({
-              model: "gemini-3.5-transcribe",
-              contents: {
-                parts: [
-                  fullAudioPart,
-                  {
-                    text: `Transcribe this full audio track verbatim with accurate punctuation, proper capitalization, numbers, and names.${settings.focusTopic ? ` Topic context: "${settings.focusTopic}".` : ""}`,
-                  },
-                ],
-              },
-            });
-            verbatimFullTranscript = (asrResp.text ?? "").trim();
-            break;
-          } catch (asrErr) {
-            if (isQuotaError(asrErr)) {
-              geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
-              break;
-            }
-            if (attempt === 1 || !isRetryableGeminiError(asrErr)) {
-              // Proceed with OpenRouter/fallback ASR pass below
-              break;
-            }
-          }
-        }
-      }
-
-      if (!verbatimFullTranscript && fullAudioPart && "inlineData" in fullAudioPart) {
+      if (fullAudioPart) {
         try {
-          const orAsrResp = await generateWithFallback(ai, {
-            requireAudio: true,
+          const asrResp = await runTaskWithFallback({
+            task: "audio_transcription",
+            asrHint: settings.focusTopic || undefined,
+            requirements: {
+              requiresAudioTranscription: true,
+              hasFileDataUri: "fileData" in fullAudioPart,
+            },
             contents: {
               parts: [
                 fullAudioPart,
                 {
-                  text: `Listen carefully to the spoken dialogue and transcribe EVERY spoken word verbatim in chronological order with accurate punctuation, capitalization, names, and numbers. Do NOT summarize or invent words. If there is no speech, reply with NO_SPEECH.${settings.focusTopic ? ` Topic context: "${settings.focusTopic}".` : ""}`,
+                  text: `Transcribe this full audio track verbatim with accurate punctuation, proper capitalization, numbers, and names. Output plain text ONLY (no timestamps, no commentary). If there is no speech, reply with NO_SPEECH.${settings.focusTopic ? ` Topic context: "${settings.focusTopic}".` : ""}`,
                 },
               ],
             },
           });
-          const cleanedTx = (orAsrResp.text ?? "").trim();
-          if (cleanedTx && cleanedTx !== "NO_SPEECH") {
+          const cleanedTx = (asrResp.text ?? "").trim();
+          if (cleanedTx && cleanedTx !== "NO_SPEECH" && cleanedTx !== "[NO_SPEECH]") {
             verbatimFullTranscript = cleanedTx;
           }
         } catch {
-          // Proceed with full audio in main analysis call
+          // Proceed with full audio in main analysis call when supported
         }
       }
     })();
@@ -3928,8 +3856,22 @@ Instructions:
 
     let response;
     try {
+      const canUseVisionTranscriptOnly = Boolean(verbatimFullTranscript && frameParts.length > 0);
+      const preferVisionOnlyInitially =
+        canUseVisionTranscriptOnly && !getProviderKeys().hasGeminiKey;
+      const primaryParts = preferVisionOnlyInitially
+        ? [...frameParts, { text: promptText }]
+        : parts;
+
       response = await generateWithFallback(ai, {
-        contents: { parts },
+        task: "video_analysis",
+        requirements: {
+          requiresVision: frameParts.length > 0,
+          requiresJson: true,
+          requiresAudioInput: !preferVisionOnlyInitially && Boolean(fullAudioPart),
+          hasFileDataUri: !preferVisionOnlyInitially && Boolean(fullAudioPart && "fileData" in fullAudioPart),
+        },
+        contents: { parts: primaryParts },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: "application/json",
@@ -3937,22 +3879,26 @@ Instructions:
         },
       });
     } catch (primaryErr) {
-      if (isRetryableGeminiError(primaryErr) && (verbatimFullTranscript || fullAudioPart || frameParts.length > 0)) {
-        onStage?.("Retrying analysis with fast audio/transcript + visual fallback...");
+      if (verbatimFullTranscript || fullAudioPart || frameParts.length > 0) {
+        onStage?.("Switching to next best compatible AI model for video analysis...");
         const leanParts: Array<
           | { text: string }
           | { inlineData: { mimeType: string; data: string } }
           | { fileData: { mimeType: string; fileUri: string } }
         > = [];
-        // Keep audio whenever we don't have a verbatim transcript so captions are never hallucinated from silent frames
-        if (!verbatimFullTranscript && fullAudioPart) {
+        const hasAudioWithoutTranscript = Boolean(!verbatimFullTranscript && fullAudioPart);
+        if (hasAudioWithoutTranscript && fullAudioPart) {
           leanParts.push(fullAudioPart);
         }
         leanParts.push(...frameParts, { text: promptText });
         response = await generateWithFallback(ai, {
-          primaryModel: "gemini-3.1-flash-lite",
-          fallbackModel: "gemini-4-hydrogen",
-          requireAudio: Boolean(!verbatimFullTranscript && fullAudioPart),
+          task: "video_analysis",
+          requirements: {
+            requiresVision: frameParts.length > 0,
+            requiresJson: true,
+            requiresAudioInput: hasAudioWithoutTranscript,
+            hasFileDataUri: hasAudioWithoutTranscript && Boolean(fullAudioPart && "fileData" in fullAudioPart),
+          },
           contents: { parts: leanParts },
           config: {
             responseMimeType: "application/json",
@@ -5036,60 +4982,28 @@ async function alignSingleAudioSegmentWithGemini(opts: {
   } = opts;
   const langRule = getSubtitleLanguageInstruction(language);
 
-  // Pass 1: Dedicated verbatim speech transcription (no timestamps or JSON overhead)
+  // Pass 1: Dedicated verbatim speech transcription via task-specific audio_transcription router
   let verbatimTranscript = "";
-  const routing = getModelRouting();
-  const canUseDirectGeminiTx =
-    Boolean(ai) &&
-    routing.provider !== "openrouter" &&
-    !shouldPreferOpenRouter() &&
-    (routing.provider === "gemini" || Date.now() >= geminiQuotaCooldownUntil);
-  if (canUseDirectGeminiTx && ai) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
-        const txResp = await ai.models.generateContent({
-          model: "gemini-3.5-transcribe",
-          contents: {
-            parts: [
-              audioPart,
-              {
-                text: `Transcribe this spoken audio verbatim with accurate punctuation, numbers, capitalization, and terminology. Never summarize or skip short filler words. If there is no speech at all, return NO_SPEECH. ${langRule}${contextHint ? ` Context / likely topic: "${contextHint}".` : ""}`,
-              },
-            ],
+  try {
+    const asrRes = await runTaskWithFallback({
+      task: "audio_transcription",
+      asrHint: contextHint || undefined,
+      asrLanguage: language,
+      requirements: {
+        requiresAudioTranscription: true,
+      },
+      contents: {
+        parts: [
+          audioPart,
+          {
+            text: `Listen carefully to this ${segDur.toFixed(2)}s audio clip and transcribe EVERY spoken word verbatim in exact chronological order. Output plain text ONLY (no timestamps, no commentary). Never invent words, paraphrase, or skip words. If there is NO spoken dialogue (only silence, noise, or instrumental music), reply with exactly: NO_SPEECH. ${langRule}${contextHint ? ` Topic context: "${contextHint}".` : ""}`,
           },
-        });
-        verbatimTranscript = (txResp.text ?? "").trim();
-        break;
-      } catch (txErr) {
-        if (isQuotaError(txErr)) {
-          geminiQuotaCooldownUntil = Date.now() + 10 * 60 * 1000;
-          break;
-        }
-        if (attempt === 1 || !isRetryableGeminiError(txErr)) {
-          break;
-        }
-      }
-    }
-  }
-
-  if (!verbatimTranscript) {
-    try {
-      const orTxResp = await generateWithFallback(ai, {
-        requireAudio: true,
-        contents: {
-          parts: [
-            audioPart,
-            {
-              text: `Listen carefully to this ${segDur.toFixed(2)}s audio clip and write down EVERY spoken word verbatim in exact chronological order. Output plain text ONLY (no timestamps, no commentary). Never invent words, paraphrase, or skip words. If there is NO spoken dialogue (only silence, noise, or instrumental music), reply with exactly: NO_SPEECH. ${langRule}${contextHint ? ` Topic context: "${contextHint}".` : ""}`,
-            },
-          ],
-        },
-      });
-      verbatimTranscript = (orTxResp.text ?? "").trim();
-    } catch {
-      // Proceed to direct audio alignment pass below
-    }
+        ],
+      },
+    });
+    verbatimTranscript = (asrRes.text ?? "").trim();
+  } catch {
+    // Proceed to direct audio alignment pass below
   }
 
   if (verbatimTranscript.toUpperCase() === "NO_SPEECH" || verbatimTranscript === "[NO_SPEECH]") {
@@ -5157,7 +5071,8 @@ Strict Accuracy Rules:
   let response;
   try {
     response = await generateWithFallback(ai, {
-      requireAudio: true,
+      task: "caption_generation",
+      requirements: { requiresAudioInput: true, requiresJson: true },
       contents: { parts },
       config: {
         thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5166,7 +5081,7 @@ Strict Accuracy Rules:
       },
     });
   } catch (err) {
-    if (verbatimTranscript && speechWindows.length > 0 && isRetryableGeminiError(err)) {
+    if (verbatimTranscript && speechWindows.length > 0) {
       // Distribute verified verbatim ASR words proportionally across real detected 10ms speech bursts
       const words = verbatimTranscript.split(/\s+/).filter(Boolean);
       const totalSpeechDur = Math.max(
@@ -5288,7 +5203,7 @@ async function generateClipCaptionsWithGemini(
   contextHint?: string,
   language: SubtitleLanguage = "auto"
 ): Promise<CaptionBeat[]> {
-  const ai = getAiClient();
+  const ai = getAiClientOrNull();
   const projWorkDir = path.join(WORK_DIR, project.id);
   fs.mkdirSync(projWorkDir, { recursive: true });
   const dur = Math.max(1, endTime - startTime);
@@ -5304,6 +5219,8 @@ async function generateClipCaptionsWithGemini(
       if (!fs.existsSync(thumbPath)) return [];
       const langRule = getSubtitleLanguageInstruction(language);
       const visualResp = await generateWithFallback(ai, {
+        task: "caption_generation",
+        requirements: { requiresVision: true, requiresAudioInput: false, requiresJson: true },
         contents: {
           parts: [
             { inlineData: { mimeType: "image/jpeg", data: fs.readFileSync(thumbPath).toString("base64") } },
@@ -5527,7 +5444,7 @@ async function generateOnScreenTextForClip(
     .map((c) => `[${Math.max(0, c.start - startTime).toFixed(1)}s] ${c.text}`)
     .join(" ");
 
-  const ai = getAiClient();
+  const ai = getAiClientOrNull();
   const modeInstruction =
     mode === "hook"
       ? `Create 1 high-retention opening hook overlay (3 to 7 words max) shown during the first 4.5 seconds (start: 0.0, end: ${Math.min(
@@ -5568,6 +5485,7 @@ Rules:
   };
 
   const response = await generateWithFallback(ai, {
+    task: "text_generation",
     contents: promptBody,
     config: {
       thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -5817,31 +5735,58 @@ Voiceover-Synced Placement Rules:
     }
 6. Provide a short, specific "reason" (3-8 words) quoting or describing the voiceover moment that triggered this SFX.`;
 
-    const ai = getAiClient();
+    const ai = getAiClientOrNull();
+    const sfxSchema = {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          sfxId: { type: Type.STRING },
+          time: { type: Type.NUMBER },
+          volume: { type: Type.NUMBER },
+          reason: { type: Type.STRING },
+        },
+        required: ["sfxId", "time", "volume", "reason"],
+      },
+    };
     const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
     if (audioPart) parts.push(audioPart);
     parts.push({ text: promptText });
 
-    const response = await generateWithFallback(ai, {
-      contents: { parts },
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              sfxId: { type: Type.STRING },
-              time: { type: Type.NUMBER },
-              volume: { type: Type.NUMBER },
-              reason: { type: Type.STRING },
-            },
-            required: ["sfxId", "time", "volume", "reason"],
-          },
+    let response;
+    try {
+      response = await generateWithFallback(ai, {
+        task: "editing_decisions",
+        requirements: {
+          requiresAudioInput: Boolean(audioPart),
+          requiresJson: true,
         },
-      },
-    });
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: sfxSchema,
+        },
+      });
+    } catch (audioErr) {
+      if (audioPart && (captionTimeline || speechWindowsSummary || pauseGapsSummary)) {
+        response = await generateWithFallback(ai, {
+          task: "editing_decisions",
+          requirements: {
+            requiresAudioInput: false,
+            requiresJson: true,
+          },
+          contents: promptText,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: sfxSchema,
+          },
+        });
+      } else {
+        throw audioErr;
+      }
+    }
 
     const validIds = new Set<string>(SFX_CATALOG_SERVER.map((s) => s.id));
     const rawList = JSON.parse((response.text ?? "[]").trim()) as Array<{
@@ -5994,23 +5939,27 @@ async function startServer() {
   });
 
   app.get("/api/ai/models", (_req, res) => {
+    const catalog = getPublicModelCatalog();
     res.json({
       selectedModel: activeAiModel,
-      hasGeminiKey: Boolean(getGeminiApiKey()),
-      hasOpenRouterKey: Boolean(getOpenRouterApiKey()),
-      defaultOpenRouterModel: process.env.OPENROUTER_MODEL?.trim() || "google/gemini-2.5-flash",
-      models: AI_MODEL_CATALOG,
+      hasGeminiKey: catalog.providers.hasGeminiKey,
+      hasOpenAiKey: catalog.providers.hasOpenAiKey,
+      hasGroqKey: catalog.providers.hasGroqKey,
+      models: catalog.selectableModels,
+      taskRouting: catalog.taskRouting,
     });
   });
 
   app.put("/api/ai/model", (req, res) => {
     const nextModel = sanitizeAiModel(req.body?.model ?? req.body?.aiModel);
     saveActiveAiModel(nextModel);
+    const catalog = getPublicModelCatalog();
     res.json({
       ok: true,
       selectedModel: activeAiModel,
-      hasGeminiKey: Boolean(getGeminiApiKey()),
-      hasOpenRouterKey: Boolean(getOpenRouterApiKey()),
+      hasGeminiKey: catalog.providers.hasGeminiKey,
+      hasOpenAiKey: catalog.providers.hasOpenAiKey,
+      hasGroqKey: catalog.providers.hasGroqKey,
     });
   });
 
@@ -6589,32 +6538,11 @@ async function startServer() {
       let usedTts = false;
 
       try {
-        const ttsAi = getTtsAiClient();
-        const ttsResponse = await ttsAi.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-          contents: [
-            {
-              role: "user",
-              parts: [{ text: sampleScript }],
-            },
-          ],
-          config: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: "Kore" },
-              },
-            },
-          },
-        });
-        const base64Audio =
-          ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (base64Audio) {
-          fs.writeFileSync(wavPath, Buffer.from(base64Audio, "base64"));
-          usedTts = true;
-        }
+        const ttsResult = await runTtsWithFallback(sampleScript);
+        fs.writeFileSync(wavPath, ttsResult.audioBuffer);
+        usedTts = true;
       } catch (ttsErr) {
-        console.warn("Gemini TTS unavailable for sample video, falling back to FFmpeg audio:", ttsErr instanceof Error ? ttsErr.message : ttsErr);
+        console.warn("AI TTS unavailable for sample video, falling back to FFmpeg audio:", ttsErr instanceof Error ? ttsErr.message : ttsErr);
       }
 
       if (!usedTts) {
@@ -6643,12 +6571,23 @@ async function startServer() {
       }
 
       const sampleMp4 = path.join(UPLOAD_DIR, `${id}_sample.mp4`);
-      await execFileAsync(FFMPEG_BIN, [
+      const sampleFontCandidates = [
+        RESOLVED_FONTS_DIR ? path.join(RESOLVED_FONTS_DIR, "NotoSans-Bold.ttf") : "",
+        path.resolve(process.cwd(), "public/fonts/NotoSans-Bold.ttf"),
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+      ].filter((p) => Boolean(p) && fs.existsSync(p));
+      const sampleFontEscaped = sampleFontCandidates[0]
+        ? sampleFontCandidates[0].replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'")
+        : null;
+      const sampleDrawText = sampleFontEscaped
+        ? `,drawtext=fontfile='${sampleFontEscaped}':text='CREATOR STUDIO SESSION':fontcolor=white:fontsize=34:x=(w-text_w)/2:y=78`
+        : "";
+      await runFfmpeg([
         "-y",
         "-i",
         wavPath,
         "-filter_complex",
-        "[0:a]showwaves=s=1280x720:mode=cline:rate=30:colors=0xA3E635|0x38BDF8[wave];color=c=0x0F131A:s=1280x720:r=30[bg];[bg][wave]overlay=0:0:shortest=1,drawbox=x=540:y=140:w=200:h=200:color=0x1E293B@0.85:t=fill,drawbox=x=540:y=140:w=200:h=200:color=0xA3E635@0.9:t=3,drawtext=fontfile=/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf:text='CREATOR STUDIO SESSION':fontcolor=white:fontsize=34:x=(w-text_w)/2:y=78[v]",
+        `[0:a]showwaves=s=1280x720:mode=cline:rate=30:colors=0xA3E635|0x38BDF8[wave];color=c=0x0F131A:s=1280x720:r=30[bg];[bg][wave]overlay=0:0:shortest=1,drawbox=x=540:y=140:w=200:h=200:color=0x1E293B@0.85:t=fill,drawbox=x=540:y=140:w=200:h=200:color=0xA3E635@0.9:t=3${sampleDrawText}[v]`,
         "-map",
         "[v]",
         "-map",
@@ -7423,7 +7362,7 @@ async function startServer() {
         .map((c) => `[${c.start.toFixed(2)}s-${c.end.toFixed(2)}s] ${c.text}`)
         .join(" | ");
 
-      const ai = getAiClient();
+      const ai = getAiClientOrNull();
       const prompt = `You are a viral short-form video pacing editor.
 Current clip window: ${currentStart.toFixed(2)}s to ${currentEnd.toFixed(2)}s (total video duration: ${project.duration.toFixed(2)}s).
 Allowed trim search window: ${winStart.toFixed(2)}s to ${winEnd.toFixed(2)}s.
@@ -7449,6 +7388,7 @@ Rules:
       };
 
       const response = await generateWithFallback(ai, {
+        task: "editing_decisions",
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -7516,7 +7456,7 @@ Rules:
           ? "Clear actionable takeaway framing ('How to...', '3 mistakes...')"
           : "High-retention viral Shorts/Reels hook energy";
 
-      const ai = getAiClient();
+      const ai = getAiClientOrNull();
       const prompt = `You are a viral short-form copywriter for YouTube Shorts, Reels, and TikTok.
 Current Title: "${title}"
 Current Hook: "${hook}"
@@ -7544,6 +7484,7 @@ Generate 3 distinct, scroll-stopping variations. For each option provide:
       };
 
       const response = await generateWithFallback(ai, {
+        task: "text_generation",
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -7589,7 +7530,7 @@ Generate 3 distinct, scroll-stopping variations. For each option provide:
         .map((b, idx) => `#${idx}: [${b.start.toFixed(2)}s-${b.end.toFixed(2)}s] "${b.text}"`)
         .join("\n");
 
-      const ai = getAiClient();
+      const ai = getAiClientOrNull();
       const prompt = `You are an AI short-form video editor updating clip settings in KlipCut Studio.
 Video total duration: ${project.duration.toFixed(2)}s
 Current Clip State:
@@ -7672,6 +7613,7 @@ Rules:
       };
 
       const response = await generateWithFallback(ai, {
+        task: "editing_decisions",
         contents: prompt,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
@@ -7713,6 +7655,7 @@ Rules:
         "ae-word-blur",
         "ae-glow-drift",
         "fade-in",
+        "neon-outline",
         "none",
       ] as const;
       const validPos = ["bottom", "middle", "top"] as const;
@@ -7891,6 +7834,7 @@ Rules:
       captionOffset = 0,
       captionPosition = "bottom",
       captionSize = "md",
+      neonOutlineConfig,
       onScreenTextEnabled = false,
       onScreenTextStyle = "white-box",
       onScreenTextAnimation = "none",
@@ -7978,11 +7922,13 @@ Rules:
         | "ae-word-snap"
         | "ae-cinematic-fade"
         | "ae-drip-glow"
+        | "neon-outline"
         | "none";
       captionMode?: "phrase" | "single-word";
       captionOffset?: number;
       captionPosition?: "bottom" | "middle" | "top";
       captionSize?: "sm" | "md" | "lg";
+      neonOutlineConfig?: NeonOutlineConfig;
       onScreenTextEnabled?: boolean;
       onScreenTextStyle?:
         | "white-box"
@@ -8068,7 +8014,10 @@ Rules:
           }
         : undefined;
 
-    const hasCaptions = captionStyle !== "none" && Array.isArray(captions) && captions.length > 0;
+    const hasCaptions =
+      (captionStyle !== "none" || captionAnimation === "neon-outline") &&
+      Array.isArray(captions) &&
+      captions.length > 0;
     const hasOnScreen =
       Boolean(onScreenTextEnabled) &&
       Array.isArray(onScreenTexts) &&
@@ -8112,6 +8061,7 @@ Rules:
           offset: Number(captionOffset) || 0,
           position: captionPosition,
           size: captionSize,
+          neonOutlineConfig,
           clipStart: safeStart,
           clipEnd: safeEnd,
           captions,
@@ -8146,6 +8096,9 @@ Rules:
         }
       }
 
+      if (!RESOLVED_FONTS_DIR) {
+        ensureFfmpegFonts();
+      }
       const escapedAss = assPath
         ? assPath.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'")
         : null;
@@ -8246,8 +8199,8 @@ Rules:
         return `${baseChainWithOutLabel};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${baseLabel}][wm]overlay=${overlayCoords},format=yuv420p${subSuffix}[vout]`;
       };
 
-      const targetExportFps = Math.round(clamp(project.fps || 30, 24, 30));
-      const needsEarlyFpsCap = (project.fps || 30) > 32;
+      const targetExportFps = Math.round(clamp(project.fps || 30, 24, 60));
+      const needsEarlyFpsCap = (project.fps || 30) > 62;
       const trim0 = needsEarlyFpsCap
         ? `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},fps=${targetExportFps},setpts=PTS-STARTPTS`
         : `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS`;
@@ -8413,11 +8366,23 @@ Rules:
         "-c:v",
         "libx264",
         "-preset",
-        "ultrafast",
+        "veryfast",
+        "-profile:v",
+        "high",
+        "-level",
+        "4.1",
         "-crf",
-        "20",
+        "19",
         "-pix_fmt",
         "yuv420p",
+        "-color_range",
+        "tv",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
         "-c:a",
         "aac",
         "-b:a",

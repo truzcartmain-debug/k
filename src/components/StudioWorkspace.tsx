@@ -46,6 +46,9 @@ import {
   ExportRecord,
   FlashColor,
   ImpactFlashMode,
+  NeonOutlineConfig,
+  NeonOutlineFontFamily,
+  NeonOutlineFontWeight,
   OnScreenTextAiMode,
   OnScreenTextAnimation,
   OnScreenTextItem,
@@ -62,6 +65,11 @@ import {
   WatermarkConfig,
   WatermarkPosition,
 } from '../types';
+import {
+  DEFAULT_NEON_OUTLINE_CONFIG,
+  resolveNeonOutlineConfig,
+  splitBeatIntoTwoLines,
+} from '../lib/neonOutline';
 import {
   downloadSrtFile,
   formatDurationLabel,
@@ -161,7 +169,11 @@ function resizeWatermarkImageToPng(file: File): Promise<string> {
         canvas.height = outH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
-          resolve(dataUrl);
+          if (file.type === 'image/svg+xml' || dataUrl.startsWith('data:image/svg+xml')) {
+            reject(new Error('Could not convert SVG logo to PNG in this browser.'));
+          } else {
+            resolve(dataUrl);
+          }
           return;
         }
         ctx.clearRect(0, 0, outW, outH);
@@ -243,11 +255,13 @@ export function StudioWorkspace({
   const [watermarkAppliedNote, setWatermarkAppliedNote] = useState(false);
   const [watermarkError, setWatermarkError] = useState<string | null>(null);
   const lastCaptionStyleRef = useRef<Record<string, CaptionStyle>>({});
-  const [lastExported, setLastExported] = useState<ExportRecord | null>(null);
+  const [lastExported, setLastExported] = useState<{
+    record: ExportRecord;
+    signature: string;
+  } | null>(null);
   const [subtitleUploadTiming, setSubtitleUploadTiming] = useState<SubtitleUploadTimingMode>('auto');
   const [subtitleUploadStatus, setSubtitleUploadStatus] = useState<string | null>(null);
   const [subtitleUploadError, setSubtitleUploadError] = useState<string | null>(null);
-
   const [isAiTrimming, setIsAiTrimming] = useState(false);
   const [aiTrimNote, setAiTrimNote] = useState<string | null>(null);
   const [isAiEditing, setIsAiEditing] = useState(false);
@@ -278,11 +292,72 @@ export function StudioWorkspace({
   const activeClip =
     project.clips.find((c) => c.id === selectedClipId) || sortedClips[0] || project.clips[0] || null;
 
+  const activeClipExportSignature = useMemo(() => {
+    if (!activeClip) return '';
+    return JSON.stringify({
+      id: activeClip.id,
+      q: exportQuality,
+      s: activeClip.startTime,
+      e: activeClip.endTime,
+      ar: activeClip.aspectRatio,
+      cm: activeClip.cropMode,
+      fx: activeClip.focusX,
+      ss: activeClip.splitSource,
+      sp: activeClip.splitSecondaryProjectId,
+      sr: activeClip.splitRatio,
+      sd: activeClip.splitDivider,
+      st: activeClip.splitTopCrop,
+      sb: activeClip.splitBottomCrop,
+      cg: activeClip.colorGrade,
+      sh: activeClip.sharpness,
+      cb: activeClip.ccBrightness,
+      cc: activeClip.ccContrast,
+      cs: activeClip.ccSaturation,
+      bp: activeClip.beatPulse,
+      is: activeClip.impactShake,
+      if: activeClip.impactFlash,
+      ifm: activeClip.impactFlashMode,
+      ee: activeClip.endingEffect,
+      emo: activeClip.endingEmoji,
+      pt: activeClip.pinnedTag,
+      wm: activeClip.watermark,
+      cst: activeClip.captionStyle,
+      can: activeClip.captionAnimation,
+      cmd: activeClip.captionMode,
+      cof: activeClip.captionOffset,
+      cps: activeClip.captionPosition,
+      csz: activeClip.captionSize,
+      caps: activeClip.captions,
+      ose: activeClip.onScreenTextEnabled,
+      oss: activeClip.onScreenTextStyle,
+      osa: activeClip.onScreenTextAnimation,
+      osp: activeClip.onScreenTextPosition,
+      osx: activeClip.onScreenTextX,
+      osy: activeClip.onScreenTextY,
+      ost: activeClip.onScreenTexts,
+      sfe: activeClip.sfxEnabled,
+      sfv: activeClip.sfxVolume,
+      sfc: activeClip.sfxCues,
+    });
+  }, [activeClip, exportQuality]);
+
   const latestExportForActive = useMemo(() => {
     if (!activeClip) return null;
-    if (lastExported && lastExported.clipId === activeClip.id) return lastExported;
-    return exportsForProject.find((e) => e.clipId === activeClip.id) || null;
-  }, [activeClip?.id, exportsForProject, lastExported]);
+    if (
+      lastExported &&
+      lastExported.record.clipId === activeClip.id &&
+      lastExported.signature === activeClipExportSignature
+    ) {
+      return lastExported.record;
+    }
+    return null;
+  }, [activeClip?.id, activeClipExportSignature, lastExported]);
+
+  const resolveVisibleCaptionStyle = (clip: ClipCandidate): CaptionStyle =>
+    clip.captionStyle !== 'none'
+      ? clip.captionStyle
+      : lastCaptionStyleRef.current[clip.id] ||
+        (clip.cropMode === 'split' ? 'reaction-pop' : 'hormozi');
 
   const handleDownloadRecord = async (record: ExportRecord) => {
     if (isDownloadingExport) return;
@@ -299,13 +374,15 @@ export function StudioWorkspace({
 
   const handleExport = async () => {
     if (!activeClip || isExporting) return;
+    const exportedClipSnapshot = activeClip;
+    const exportedSig = activeClipExportSignature;
     setIsExporting(true);
     setExportError(null);
     setExportStage('Preparing MP4 render...');
     try {
-      const rec = await onExportClip(activeClip, exportQuality, (st) => setExportStage(st));
+      const rec = await onExportClip(exportedClipSnapshot, exportQuality, (st) => setExportStage(st));
       if (rec) {
-        setLastExported(rec);
+        setLastExported({ record: rec, signature: exportedSig });
         setExportStage('Downloading MP4...');
         await handleDownloadRecord(rec);
       }
@@ -658,8 +735,299 @@ export function StudioWorkspace({
     { id: 'focus-blur', label: 'Focus Blur' },
     { id: 'glow-sweep', label: 'Neon Glow' },
     { id: 'flip-in', label: 'Snap Rise' },
+    { id: 'neon-outline', label: 'Neon Outline Kinetic Typography' },
     { id: 'none', label: 'Static (Off)' },
   ];
+
+  const selectCaptionAnimation = (animId: CaptionAnimation) => {
+    if (animId === 'neon-outline') {
+      onUpdateClip(activeClip.id, {
+        captionAnimation: 'neon-outline',
+        captionPosition: 'middle',
+        captionMode: 'phrase',
+        neonOutlineConfig: {
+          ...DEFAULT_NEON_OUTLINE_CONFIG,
+          ...(activeClip.neonOutlineConfig || {}),
+        },
+      });
+    } else {
+      onUpdateClip(activeClip.id, { captionAnimation: animId });
+    }
+  };
+
+  const updateNeonOutline = (patch: Partial<NeonOutlineConfig>) => {
+    const merged = resolveNeonOutlineConfig({
+      ...(activeClip.neonOutlineConfig || {}),
+      ...patch,
+    });
+    onUpdateClip(activeClip.id, { neonOutlineConfig: merged });
+  };
+
+  const renderNeonOutlineControls = () => {
+    if (activeClip.captionStyle === 'none' || activeClip.captionAnimation !== 'neon-outline') {
+      return null;
+    }
+    const cfg = resolveNeonOutlineConfig(activeClip.neonOutlineConfig);
+    return (
+      <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-zinc-950">
+            Neon Outline Kinetic Settings
+          </span>
+          <button
+            type="button"
+            onClick={() => updateNeonOutline(DEFAULT_NEON_OUTLINE_CONFIG)}
+            className="text-[11px] font-medium text-zinc-500 hover:text-zinc-950 cursor-pointer"
+          >
+            Reset Defaults
+          </button>
+        </div>
+
+        {/* 4 Core Toggles */}
+        <div className="grid grid-cols-2 gap-1.5">
+          {(
+            [
+              { key: 'solidFirstLine', label: 'Solid First Line' },
+              { key: 'outlinedSecondLine', label: 'Outlined Second Line' },
+              { key: 'progressiveReveal', label: 'Progressive Reveal' },
+              { key: 'neonGlow', label: 'Neon Glow' },
+            ] as const
+          ).map((tg) => {
+            const on = cfg[tg.key];
+            return (
+              <button
+                key={tg.key}
+                type="button"
+                aria-pressed={on}
+                onClick={() => updateNeonOutline({ [tg.key]: !on })}
+                className={`py-1.5 px-2 rounded border text-[11px] font-medium flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                  on
+                    ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                    : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-400'
+                }`}
+              >
+                <span className="truncate">{tg.label}</span>
+                <span className="font-mono text-[10px]">{on ? 'ON' : 'OFF'}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Font Family & Weight */}
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-zinc-600">Font Family</span>
+            <select
+              value={cfg.fontFamily}
+              onChange={(e) =>
+                updateNeonOutline({ fontFamily: e.target.value as NeonOutlineFontFamily })
+              }
+              className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-950 focus:outline-none focus:border-zinc-950"
+            >
+              <option value="Liberation Sans">Geometric Sans (Helvetica/Arial)</option>
+              <option value="Noto Sans">Noto Sans</option>
+              <option value="DejaVu Sans">DejaVu Wide Sans</option>
+              <option value="Liberation Serif">Editorial Serif</option>
+            </select>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-zinc-600">Font Weight</span>
+            <select
+              value={cfg.fontWeight}
+              onChange={(e) =>
+                updateNeonOutline({ fontWeight: e.target.value as NeonOutlineFontWeight })
+              }
+              className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-[11px] text-zinc-950 focus:outline-none focus:border-zinc-950"
+            >
+              <option value="medium">Medium (500)</option>
+              <option value="bold">Bold (700)</option>
+              <option value="extrabold">Extra Bold (800)</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Caption Position */}
+        <div className="space-y-1">
+          <span className="block text-[11px] font-medium text-zinc-600">Caption Position</span>
+          <div className="grid grid-cols-3 gap-1">
+            {(['bottom', 'middle', 'top'] as CaptionPosition[]).map((pos) => (
+              <button
+                key={pos}
+                type="button"
+                onClick={() => onUpdateClip(activeClip.id, { captionPosition: pos })}
+                className={`py-1 rounded text-[11px] capitalize cursor-pointer border ${
+                  activeClip.captionPosition === pos
+                    ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                    : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                }`}
+              >
+                {pos}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Text Color & Outline Color */}
+        <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-zinc-600">Text Color</span>
+            <div className="flex items-center gap-1.5 rounded border border-zinc-200 bg-white px-2 py-1">
+              <input
+                type="color"
+                value={cfg.textColor}
+                onChange={(e) => updateNeonOutline({ textColor: e.target.value })}
+                className="w-5 h-5 rounded border-0 bg-transparent p-0 cursor-pointer"
+              />
+              <span className="text-[11px] font-mono text-zinc-700">{cfg.textColor}</span>
+            </div>
+          </label>
+          <label className="space-y-1">
+            <span className="block text-[11px] font-medium text-zinc-600">Outline Color</span>
+            <div className="flex items-center gap-1.5 rounded border border-zinc-200 bg-white px-2 py-1">
+              <input
+                type="color"
+                value={cfg.outlineColor}
+                onChange={(e) => updateNeonOutline({ outlineColor: e.target.value })}
+                className="w-5 h-5 rounded border-0 bg-transparent p-0 cursor-pointer"
+              />
+              <span className="text-[11px] font-mono text-zinc-700">{cfg.outlineColor}</span>
+            </div>
+          </label>
+        </div>
+
+        {/* Typography & Timing Sliders */}
+        <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-[11px]">
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Font Size</span>
+              <span className="font-mono tabular-nums">{cfg.fontSize.toFixed(2)}x</span>
+            </div>
+            <input
+              type="range"
+              min={0.65}
+              max={1.6}
+              step={0.05}
+              value={cfg.fontSize}
+              onChange={(e) => updateNeonOutline({ fontSize: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Letter Spacing</span>
+              <span className="font-mono tabular-nums">{cfg.letterSpacing.toFixed(2)}em</span>
+            </div>
+            <input
+              type="range"
+              min={-0.02}
+              max={0.25}
+              step={0.01}
+              value={cfg.letterSpacing}
+              onChange={(e) => updateNeonOutline({ letterSpacing: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Outline Thickness</span>
+              <span className="font-mono tabular-nums">{cfg.outlineThickness.toFixed(1)}px</span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={4.5}
+              step={0.1}
+              value={cfg.outlineThickness}
+              onChange={(e) => updateNeonOutline({ outlineThickness: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Line Spacing</span>
+              <span className="font-mono tabular-nums">{Math.round(cfg.lineSpacing)}px</span>
+            </div>
+            <input
+              type="range"
+              min={-4}
+              max={36}
+              step={1}
+              value={cfg.lineSpacing}
+              onChange={(e) => updateNeonOutline({ lineSpacing: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Glow Intensity</span>
+              <span className="font-mono tabular-nums">{Math.round(cfg.glowIntensity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={2.0}
+              step={0.05}
+              value={cfg.glowIntensity}
+              onChange={(e) => updateNeonOutline({ glowIntensity: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Glow Radius</span>
+              <span className="font-mono tabular-nums">{Math.round(cfg.glowRadius)}px</span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={32}
+              step={1}
+              value={cfg.glowRadius}
+              onChange={(e) => updateNeonOutline({ glowRadius: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Anim Speed</span>
+              <span className="font-mono tabular-nums">{cfg.animationSpeed.toFixed(2)}x</span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={2.0}
+              step={0.05}
+              value={cfg.animationSpeed}
+              onChange={(e) => updateNeonOutline({ animationSpeed: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+
+          <label className="space-y-0.5">
+            <div className="flex justify-between text-zinc-600">
+              <span>Anim Duration</span>
+              <span className="font-mono tabular-nums">{cfg.animationDuration.toFixed(1)}s</span>
+            </div>
+            <input
+              type="range"
+              min={1.5}
+              max={6.0}
+              step={0.1}
+              value={cfg.animationDuration}
+              onChange={(e) => updateNeonOutline({ animationDuration: Number(e.target.value) })}
+              className="w-full accent-zinc-950"
+            />
+          </label>
+        </div>
+      </div>
+    );
+  };
 
   const onScreenAnimationChoices: Array<{ id: OnScreenTextAnimation; label: string }> = [
     { id: 'none', label: 'Static (Off)' },
@@ -897,11 +1265,7 @@ export function StudioWorkspace({
                     </option>
                   ))}
                 {aiModel !== 'auto' && !aiModels.some((m) => m.id === aiModel) && (
-                  <option value={aiModel}>
-                    {aiModel.startsWith('openrouter:')
-                      ? `OpenRouter · ${aiModel.slice('openrouter:'.length)}`
-                      : aiModel}
-                  </option>
+                  <option value={aiModel}>{aiModel}</option>
                 )}
               </select>
             </div>
@@ -3048,10 +3412,10 @@ export function StudioWorkspace({
                         <button
                           key={anim.id}
                           type="button"
-                          onClick={() =>
-                            onUpdateClip(activeClip.id, { captionAnimation: anim.id })
-                          }
+                          onClick={() => selectCaptionAnimation(anim.id)}
                           className={`py-2 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
+                            anim.id === 'neon-outline' ? 'col-span-2 sm:col-span-3' : ''
+                          } ${
                             currentAnim === anim.id
                               ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
                               : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
@@ -3062,6 +3426,7 @@ export function StudioWorkspace({
                       );
                     })}
                   </div>
+                  {renderNeonOutlineControls()}
                 </div>
               )}
 
@@ -3791,7 +4156,10 @@ export function StudioWorkspace({
                         text: 'New caption beat',
                       };
                       const next = [...activeClip.captions, newBeat].sort((a, b) => a.start - b.start);
-                      onUpdateClip(activeClip.id, { captions: next });
+                      onUpdateClip(activeClip.id, {
+                        captions: next,
+                        captionStyle: resolveVisibleCaptionStyle(activeClip),
+                      });
                     }}
                     className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg bg-white border border-zinc-200 hover:border-zinc-400 text-xs font-medium text-zinc-900 cursor-pointer whitespace-nowrap"
                   >
@@ -3828,10 +4196,10 @@ export function StudioWorkspace({
                           <button
                             key={anim.id}
                             type="button"
-                            onClick={() =>
-                              onUpdateClip(activeClip.id, { captionAnimation: anim.id })
-                            }
+                            onClick={() => selectCaptionAnimation(anim.id)}
                             className={`py-1.5 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
+                              anim.id === 'neon-outline' ? 'col-span-2 sm:col-span-3' : ''
+                            } ${
                               currentAnim === anim.id
                                 ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
                                 : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
@@ -3843,6 +4211,7 @@ export function StudioWorkspace({
                       })}
                     </div>
                   </div>
+                  {renderNeonOutlineControls()}
 
                   <div className="grid grid-cols-2 gap-2">
                     {(
@@ -3973,7 +4342,10 @@ export function StudioWorkspace({
                       }
                     });
                     if (generated.length > 0) {
-                      onUpdateClip(activeClip.id, { captions: generated });
+                      onUpdateClip(activeClip.id, {
+                        captions: generated,
+                        captionStyle: resolveVisibleCaptionStyle(activeClip),
+                      });
                     }
                   }}
                   className="w-full py-1.5 px-3 rounded-lg border border-zinc-200 bg-white hover:border-zinc-400 text-xs font-medium text-zinc-900 transition-colors cursor-pointer"
@@ -4060,6 +4432,7 @@ export function StudioWorkspace({
                           Math.min(activeClip.endTime, start + 2.5).toFixed(2)
                         );
                         onUpdateClip(activeClip.id, {
+                          captionStyle: resolveVisibleCaptionStyle(activeClip),
                           captions: [
                             {
                               id: `cap_man_${Date.now().toString(36)}`,
@@ -4134,15 +4507,60 @@ export function StudioWorkspace({
                                 return {
                                   ...c,
                                   text: nextText,
+                                  line1: undefined,
+                                  line2: undefined,
                                   words: c.words.map((w, wi) => ({ ...w, word: nextTokens[wi] })),
                                 };
                               }
-                              return { ...c, text: nextText, words: undefined };
+                              return { ...c, text: nextText, line1: undefined, line2: undefined, words: undefined };
                             });
                             onUpdateClip(activeClip.id, { captions: updated });
                           }}
                           className="w-full bg-white border border-zinc-200 rounded px-2 py-1 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950"
                         />
+                        {activeClip.captionAnimation === 'neon-outline' && (() => {
+                          const split = splitBeatIntoTwoLines(beat);
+                          return (
+                            <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                              <input
+                                type="text"
+                                value={beat.line1 ?? split.line1}
+                                placeholder="Line 1 (Solid)"
+                                aria-label={`Caption beat ${idx + 1} line 1`}
+                                onChange={(e) => {
+                                  const nextL1 = e.target.value;
+                                  const curL2 = beat.line2 ?? split.line2;
+                                  const joined = [nextL1.trim(), curL2.trim()].filter(Boolean).join(' ');
+                                  const updated = activeClip.captions.map((c) =>
+                                    c.id === beat.id
+                                      ? { ...c, line1: nextL1, line2: curL2, text: joined || c.text }
+                                      : c
+                                  );
+                                  onUpdateClip(activeClip.id, { captions: updated });
+                                }}
+                                className="w-full bg-zinc-50 border border-zinc-200 rounded px-2 py-1 text-[11px] font-medium text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950"
+                              />
+                              <input
+                                type="text"
+                                value={beat.line2 ?? split.line2}
+                                placeholder="Line 2 (Outline)"
+                                aria-label={`Caption beat ${idx + 1} line 2`}
+                                onChange={(e) => {
+                                  const nextL2 = e.target.value;
+                                  const curL1 = beat.line1 ?? split.line1;
+                                  const joined = [curL1.trim(), nextL2.trim()].filter(Boolean).join(' ');
+                                  const updated = activeClip.captions.map((c) =>
+                                    c.id === beat.id
+                                      ? { ...c, line1: curL1, line2: nextL2, text: joined || c.text }
+                                      : c
+                                  );
+                                  onUpdateClip(activeClip.id, { captions: updated });
+                                }}
+                                className="w-full bg-zinc-50 border border-zinc-200 rounded px-2 py-1 text-[11px] font-medium text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950"
+                              />
+                            </div>
+                          );
+                        })()}
                         <div className="grid grid-cols-2 gap-2 text-[11px]">
                           <label className="flex items-center justify-between gap-1.5 bg-zinc-50 border border-zinc-200 rounded px-2 py-0.5 text-zinc-500">
                             <span>In (s)</span>

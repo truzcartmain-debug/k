@@ -161,7 +161,12 @@ export default function App() {
   const [settings, setSettings] = useState<AnalysisSettings>(() => {
     let savedModel = 'auto';
     try {
-      savedModel = localStorage.getItem('klipcut_ai_model') || 'auto';
+      const rawSaved = localStorage.getItem('klipcut_ai_model') || 'auto';
+      savedModel = rawSaved.startsWith('openrouter:')
+        ? 'auto'
+        : rawSaved === 'gemini-3.1-flash-lite'
+          ? 'gemini-3.8-flash'
+          : rawSaved;
     } catch {
       savedModel = 'auto';
     }
@@ -185,7 +190,7 @@ export default function App() {
       id: 'auto',
       label: 'Auto (Best Available)',
       provider: 'auto',
-      description: 'Automatically picks the best configured provider and model',
+      description: 'Automatically picks the best Gemini model',
       supportsAudio: true,
     },
     {
@@ -196,44 +201,15 @@ export default function App() {
       supportsAudio: true,
     },
     {
-      id: 'gemini-3.1-flash-lite',
-      label: 'Gemini 3.1 Flash Lite',
+      id: 'gemini-3.8-flash',
+      label: 'Gemini 3.8 Flash',
       provider: 'gemini',
-      description: 'Ultra-fast, lightweight Gemini model for rapid edits',
-      supportsAudio: true,
-    },
-    {
-      id: 'openrouter:google/gemini-2.5-flash',
-      label: 'OpenRouter · Gemini 2.5 Flash',
-      provider: 'openrouter',
-      description: 'Fast multimodal audio + vision via OpenRouter',
-      supportsAudio: true,
-    },
-    {
-      id: 'openrouter:google/gemini-2.5-pro',
-      label: 'OpenRouter · Gemini 2.5 Pro',
-      provider: 'openrouter',
-      description: 'Highest-accuracy reasoning & subtitle alignment via OpenRouter',
-      supportsAudio: true,
-    },
-    {
-      id: 'openrouter:google/gemini-2.5-flash-lite',
-      label: 'OpenRouter · Gemini 2.5 Flash Lite',
-      provider: 'openrouter',
-      description: 'Low-cost rapid OpenRouter model',
-      supportsAudio: true,
-    },
-    {
-      id: 'openrouter:openai/gpt-4o-audio-preview',
-      label: 'OpenRouter · GPT-4o Audio',
-      provider: 'openrouter',
-      description: 'OpenAI multimodal audio preview via OpenRouter',
+      description: 'Fast multimodal Gemini 3.8 Flash model for rapid edits',
       supportsAudio: true,
     },
   ]);
   const [aiProviderStatus, setAiProviderStatus] = useState<AiProviderStatus>({
     hasGeminiKey: false,
-    hasOpenRouterKey: false,
   });
   const [autoAnalyze, setAutoAnalyze] = useState(true);
 
@@ -383,7 +359,8 @@ export default function App() {
           safeParseJson<{
             selectedModel?: string;
             hasGeminiKey?: boolean;
-            hasOpenRouterKey?: boolean;
+            hasOpenAiKey?: boolean;
+            hasGroqKey?: boolean;
             models?: AiModelOption[];
           }>(r)
         )
@@ -396,12 +373,14 @@ export default function App() {
           }
           setAiProviderStatus({
             hasGeminiKey: Boolean(modelRes.hasGeminiKey),
-            hasOpenRouterKey: Boolean(modelRes.hasOpenRouterKey),
+            hasOpenAiKey: Boolean(modelRes.hasOpenAiKey),
+            hasGroqKey: Boolean(modelRes.hasGroqKey),
           });
           if (modelRes.selectedModel) {
             let localPref: string | null = null;
             try {
-              localPref = localStorage.getItem('klipcut_ai_model');
+              const rawPref = localStorage.getItem('klipcut_ai_model');
+              localPref = rawPref && !rawPref.startsWith('openrouter:') ? rawPref : null;
             } catch {
               localPref = null;
             }
@@ -442,12 +421,13 @@ export default function App() {
             setSavedPresets(mergedUser);
             saveLocalPresets(mergedUser, signedInUser.id);
             if (userDataRes.data?.settings) {
-              const userModel = userDataRes.data.settings.aiModel;
-              if (userModel) {
-                setSelectedAiModelHeader(userModel);
-              }
+              const rawUserModel = userDataRes.data.settings.aiModel;
+              const userModel =
+                rawUserModel && !rawUserModel.startsWith('openrouter:') ? rawUserModel : 'auto';
+              setSelectedAiModelHeader(userModel);
               setSettings({
                 ...userDataRes.data.settings,
+                aiModel: userModel,
                 maxDuration: userDataRes.data.settings.maxDuration ?? 0,
               });
             }
@@ -1464,6 +1444,7 @@ export default function App() {
           watermark: clip.watermark,
           captionStyle: clip.captionStyle,
           captionAnimation: clip.captionAnimation || 'word-pop',
+          neonOutlineConfig: clip.neonOutlineConfig,
           captionMode: clip.captionMode || 'phrase',
           captionOffset: clip.captionOffset || 0,
           captionPosition: clip.captionPosition,

@@ -30,6 +30,7 @@ export type CaptionAnimation =
   | 'flip-in'
   | 'slide-up'
   | 'typewriter'
+  | 'neon-outline'
   | 'none';
 export type CaptionMode = 'phrase' | 'single-word';
 export type CaptionPosition = 'bottom' | 'middle' | 'top';
@@ -131,8 +132,37 @@ export interface CaptionBeat {
   start: number;
   end: number;
   text: string;
+  line1?: string;
+  line2?: string;
   emphasisWord?: string;
   words?: CaptionWord[];
+}
+
+export type NeonOutlineFontFamily =
+  | 'Liberation Sans'
+  | 'Noto Sans'
+  | 'DejaVu Sans'
+  | 'Liberation Serif';
+
+export type NeonOutlineFontWeight = 'medium' | 'bold' | 'extrabold';
+
+export interface NeonOutlineConfig {
+  fontFamily?: NeonOutlineFontFamily;
+  fontSize?: number; // scale multiplier 0.65 to 1.6 (default 1.0)
+  fontWeight?: NeonOutlineFontWeight; // default 'bold'
+  letterSpacing?: number; // em (-0.02 to 0.25, default 0.08)
+  textColor?: string; // hex default '#FFFFFF'
+  outlineColor?: string; // hex default '#FFFFFF'
+  outlineThickness?: number; // px at 1080p ref (0.5 to 4.5, default 1.8)
+  glowIntensity?: number; // 0 to 2.0 (default 1.0)
+  glowRadius?: number; // px at 1080p ref (0 to 32, default 14)
+  lineSpacing?: number; // px at 1080p ref (-4 to 36, default 10)
+  animationSpeed?: number; // 0.5 to 2.0 (default 1.0)
+  animationDuration?: number; // seconds 1.5 to 6.0 (default 3.5)
+  solidFirstLine?: boolean; // default true
+  outlinedSecondLine?: boolean; // default true
+  progressiveReveal?: boolean; // default true
+  neonGlow?: boolean; // default true
 }
 
 export interface ScoreBreakdown {
@@ -193,6 +223,7 @@ export interface ClipCandidate {
   watermark?: WatermarkConfig;
   captionStyle: CaptionStyle;
   captionAnimation?: CaptionAnimation;
+  neonOutlineConfig?: NeonOutlineConfig;
   captionMode?: CaptionMode;
   captionOffset?: number;
   captionPosition: CaptionPosition;
@@ -225,14 +256,15 @@ export type VideoMode = 'standard' | 'streamer';
 export interface AiModelOption {
   id: string;
   label: string;
-  provider: 'auto' | 'gemini' | 'openrouter';
+  provider: 'auto' | 'gemini' | 'openai' | 'groq';
   description: string;
   supportsAudio: boolean;
 }
 
 export interface AiProviderStatus {
   hasGeminiKey: boolean;
-  hasOpenRouterKey: boolean;
+  hasOpenAiKey?: boolean;
+  hasGroqKey?: boolean;
 }
 
 export interface AnalysisSettings {
@@ -312,6 +344,7 @@ export interface ClipPresetSettings {
   watermark?: WatermarkConfig;
   captionStyle: CaptionStyle;
   captionAnimation?: CaptionAnimation;
+  neonOutlineConfig?: NeonOutlineConfig;
   captionMode?: CaptionMode;
   captionOffset?: number;
   captionPosition: CaptionPosition;

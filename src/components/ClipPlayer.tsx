@@ -15,6 +15,13 @@ import { formatTimecode } from '../utils/format';
 import { apiUrl, mediaUrl } from '../lib/api';
 import { fetchBinaryInChunks } from '../lib/download';
 import { SFX_BY_ID } from '../data/sfxLibrary';
+import {
+  computeNeonOutlineMetrics,
+  evaluateNeonOutlineFrame,
+  hexToRgb,
+  resolveNeonOutlineConfig,
+  splitBeatIntoTwoLines,
+} from '../lib/neonOutline';
 
 interface ClipPlayerProps {
   project: VideoProject;
@@ -183,6 +190,13 @@ export function ClipPlayer({
   const [osDragPos, setOsDragPos] = useState<{ x: number; y: number } | null>(null);
   const osDidDragRef = useRef(false);
   const [liveTime, setLiveTime] = useState(currentTime);
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>(() =>
+    clip.aspectRatio === '9:16'
+      ? { width: 290, height: 515 }
+      : clip.aspectRatio === '1:1'
+      ? { width: 360, height: 360 }
+      : { width: 600, height: 337.5 }
+  );
   const [videoReady, setVideoReady] = useState(false);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [videoRetryNonce, setVideoRetryNonce] = useState(0);
@@ -193,6 +207,26 @@ export function ClipPlayer({
   const prevIsSplitRef = useRef(clip.cropMode === 'split');
   const lastParentSyncRef = useRef(0);
   const triggeredSfxRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const el = stageBoxRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 20 && rect.height > 20) {
+        setStageSize((prev) =>
+          Math.abs(prev.width - rect.width) > 1 || Math.abs(prev.height - rect.height) > 1
+            ? { width: rect.width, height: rect.height }
+            : prev
+        );
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(syncSize);
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [clip.aspectRatio]);
 
   const clipDuration = Math.max(0.5, clip.endTime - clip.startTime);
   const directVideoSrc = useMemo(() => {
@@ -633,6 +667,176 @@ export function ClipPlayer({
 
   const renderStyledCaption = (beat: CaptionBeat) => {
     const resolvedStyle = normalizeAeStyle(clip.captionStyle);
+    const anim = normalizeAeAnim(clip.captionAnimation || 'word-pop');
+
+    if (anim === 'neon-outline') {
+      const neonCfg = resolveNeonOutlineConfig(clip.neonOutlineConfig);
+      const { line1, line2 } = splitBeatIntoTwoLines(beat);
+      if (!line1 && !line2) return null;
+
+      const metrics = computeNeonOutlineMetrics({
+        width: stageSize.width,
+        height: stageSize.height,
+        cfg: neonCfg,
+        captionSize: clip.captionSize,
+        line1,
+        line2,
+      });
+
+      const l1Joined = metrics.l1Lines.join('');
+      const l2Joined = metrics.l2Lines.join('');
+      const frame = evaluateNeonOutlineFrame({
+        relTime: Math.max(0, captionTime - beat.start),
+        beatDuration: Math.max(0.2, beat.end - beat.start),
+        cfg: neonCfg,
+        line1CharCount: Array.from(l1Joined).length,
+        line2CharCount: Array.from(l2Joined).length,
+      });
+
+      if (!frame.visible) return null;
+
+      const fontWeightCss =
+        neonCfg.fontWeight === 'medium' ? 500 : neonCfg.fontWeight === 'extrabold' ? 800 : 700;
+      const fontStack = `'${neonCfg.fontFamily}', 'Liberation Sans', 'Noto Sans', Arial, sans-serif`;
+
+      const rgb1 = hexToRgb(neonCfg.textColor);
+      const rgb2 = hexToRgb(neonCfg.outlineColor);
+
+      const buildGlowFilter = (
+        rgb: { r: number; g: number; b: number },
+        factor: number,
+        isOutlineLayer: boolean,
+        brightBoost = 0
+      ): string | undefined => {
+        const parts: string[] = [];
+        if (brightBoost > 0.01) {
+          parts.push(`brightness(${(1 + brightBoost).toFixed(3)})`);
+        }
+        if (neonCfg.neonGlow && factor > 0.01 && metrics.glowRadiusPx > 0.1) {
+          const rNear = Math.max(1.2, metrics.glowRadiusPx * (isOutlineLayer ? 0.42 : 0.45));
+          const rFar = Math.max(2.5, metrics.glowRadiusPx * (isOutlineLayer ? 1.15 : 1.25));
+          const aNear = Math.min(0.95, (isOutlineLayer ? 0.72 : 0.82) * Math.min(1.6, factor));
+          const aFar = Math.min(0.75, (isOutlineLayer ? 0.42 : 0.48) * Math.min(1.6, factor));
+          parts.push(
+            `drop-shadow(0 0 ${rNear.toFixed(1)}px rgba(${rgb.r},${rgb.g},${rgb.b},${aNear.toFixed(3)}))`
+          );
+          parts.push(
+            `drop-shadow(0 0 ${rFar.toFixed(1)}px rgba(${rgb.r},${rgb.g},${rgb.b},${aFar.toFixed(3)}))`
+          );
+        }
+        return parts.length > 0 ? parts.join(' ') : undefined;
+      };
+
+      const renderNeonLines = (
+        subLines: string[],
+        fontPx: number,
+        letterSpacingPx: number,
+        charAlphas: number[],
+        isSolid: boolean,
+        fillHex: string,
+        strokeHex: string,
+        glowFilter: string | undefined,
+        keyPrefix: string
+      ) => {
+        if (subLines.length === 0) return null;
+        let charIdx = 0;
+        return (
+          <div
+            style={{
+              fontFamily: fontStack,
+              fontWeight: fontWeightCss,
+              fontSize: `${fontPx.toFixed(2)}px`,
+              lineHeight: 1.1,
+              letterSpacing: `${letterSpacingPx.toFixed(2)}px`,
+              paddingLeft: `${(letterSpacingPx / 2).toFixed(2)}px`,
+              filter: glowFilter,
+              color: isSolid ? fillHex : 'transparent',
+              WebkitTextFillColor: isSolid ? fillHex : 'transparent',
+              WebkitTextStroke: isSolid ? '0px transparent' : `${metrics.previewStrokePx.toFixed(2)}px ${strokeHex}`,
+            }}
+            className="text-center uppercase select-none"
+          >
+            {subLines.map((subLine, sIdx) => {
+              const tokens = subLine.split(/( )/);
+              return (
+                <div key={`${keyPrefix}_sub_${sIdx}`} className="whitespace-nowrap">
+                  {tokens.map((tok, tIdx) => {
+                    if (tok === ' ') {
+                      const a = charAlphas[charIdx] ?? 1;
+                      charIdx += 1;
+                      return (
+                        <span key={`${keyPrefix}_sp_${sIdx}_${tIdx}`} style={{ opacity: a.toFixed(3) }}>
+                          {' '}
+                        </span>
+                      );
+                    }
+                    const chars = Array.from(tok);
+                    return (
+                      <span key={`${keyPrefix}_wd_${sIdx}_${tIdx}`} className="inline-block whitespace-nowrap">
+                        {chars.map((ch, cIdx) => {
+                          const a = charAlphas[charIdx] ?? 1;
+                          charIdx += 1;
+                          return (
+                            <span
+                              key={`${keyPrefix}_ch_${sIdx}_${tIdx}_${cIdx}`}
+                              style={{ opacity: a.toFixed(3) }}
+                            >
+                              {ch}
+                            </span>
+                          );
+                        })}
+                      </span>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        );
+      };
+
+      const l1Filter = buildGlowFilter(
+        rgb1,
+        frame.l1GlowFactor,
+        !neonCfg.solidFirstLine,
+        frame.phase === 'line1' ? 0.14 * frame.l1GlowFactor : 0
+      );
+      const l2Filter = buildGlowFilter(rgb2, frame.l2GlowFactor, neonCfg.outlinedSecondLine);
+
+      return (
+        <div
+          style={{
+            maxWidth: `${Math.round(metrics.safeMaxW)}px`,
+            gap: `${metrics.lineSpacingPx.toFixed(1)}px`,
+          }}
+          className="flex flex-col items-center justify-center pointer-events-none"
+        >
+          {renderNeonLines(
+            metrics.l1Lines,
+            metrics.l1FontPx,
+            metrics.l1LetterSpacingPx,
+            frame.l1CharAlphas,
+            neonCfg.solidFirstLine,
+            neonCfg.textColor,
+            neonCfg.textColor,
+            l1Filter,
+            `${beat.id}_l1`
+          )}
+          {renderNeonLines(
+            metrics.l2Lines,
+            metrics.l2FontPx,
+            metrics.l2LetterSpacingPx,
+            frame.l2CharAlphas,
+            !neonCfg.outlinedSecondLine,
+            neonCfg.outlineColor,
+            neonCfg.outlineColor,
+            l2Filter,
+            `${beat.id}_l2`
+          )}
+        </div>
+      );
+    }
+
     const isSpeedViral = resolvedStyle === 'speed-viral';
     const isAeGlowStyle = isAeGlowPreset(resolvedStyle);
     const aeGlowClass = getAeGlowClass(resolvedStyle);
@@ -648,7 +852,6 @@ export function ClipPlayer({
     if (words.length === 0) return null;
 
     const emphasis = beat.emphasisWord?.trim().toLowerCase();
-    const anim = normalizeAeAnim(clip.captionAnimation || 'word-pop');
     const mode = clip.captionMode || 'phrase';
 
     const getSpeedWordColorClass = (word: string, wordIdx: number, beatIdxVal: number): string => {
@@ -953,12 +1156,17 @@ export function ClipPlayer({
                 }`
               : `inline-block opacity-0`;
           } else if (anim === 'ae-crimson-split') {
-            // Frame 00:06-00:07: Crisp white lead clause + glowing crimson-red second clause with soft blur reveal
+            // Frame 00:06-00:07: Crisp lead clause + crimson-red second clause with soft blur reveal
             const revealed = i <= activeWordIdx;
+            const lightBoxCap = resolvedStyle === 'clean';
             wordClass = revealed
               ? `inline-block ${
                   isCrimsonClause
-                    ? 'animate-klip-ae-crimson-split ae-crimson-accent'
+                    ? lightBoxCap
+                      ? 'animate-klip-ae-crimson-split text-red-600 font-bold'
+                      : 'animate-klip-ae-crimson-split ae-crimson-accent'
+                    : lightBoxCap
+                    ? 'animate-klip-ae-word-blur text-slate-950'
                     : 'animate-klip-ae-word-blur ae-white-halo-text'
                 }`
               : `inline-block opacity-0`;
@@ -1690,13 +1898,18 @@ export function ClipPlayer({
                     const revealWindow = Math.min(1.4, Math.max(0.35, (item.end - item.start) * 0.55));
                     const progress = Math.min(1, Math.max(0, (liveTime - item.start) / revealWindow));
                     const visibleCount = Math.max(1, Math.ceil(progress * tokens.length));
+                    const lightOsBox = osStyle === 'white-box' || osStyle === 'lime-box';
                     displayText = tokens.map((w, wi) => (
                       <React.Fragment key={wi}>
                         <span
                           className={
                             wi < visibleCount
                               ? wi >= splitAt
-                                ? 'inline-block animate-klip-ae-crimson-split ae-crimson-accent'
+                                ? lightOsBox
+                                  ? 'inline-block animate-klip-ae-crimson-split text-red-600'
+                                  : 'inline-block animate-klip-ae-crimson-split ae-crimson-accent'
+                                : lightOsBox
+                                ? 'inline-block animate-klip-ae-word-blur'
                                 : 'inline-block animate-klip-ae-word-blur ae-white-halo-text'
                               : 'inline-block opacity-0'
                           }

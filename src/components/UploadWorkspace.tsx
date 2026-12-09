@@ -83,8 +83,6 @@ export function UploadWorkspace({
   aiProviderStatus,
 }: UploadWorkspaceProps) {
   const [isDragging, setIsDragging] = useState(false);
-  const [customSlugOpen, setCustomSlugOpen] = useState(false);
-  const [customSlugInput, setCustomSlugInput] = useState('');
   const dragDepth = useRef(0);
 
   const isBusy = Boolean(uploadProgress?.active || analyzingStage || sampleLoading);
@@ -596,92 +594,47 @@ export function UploadWorkspace({
                   </label>
                   {aiProviderStatus && (
                     <span className="text-[11px] font-mono text-zinc-500">
-                      {aiProviderStatus.hasOpenRouterKey && aiProviderStatus.hasGeminiKey
-                        ? 'Gemini + OpenRouter'
-                        : aiProviderStatus.hasOpenRouterKey
-                        ? 'OpenRouter Ready'
-                        : aiProviderStatus.hasGeminiKey
-                        ? 'Gemini Ready'
+                      {aiProviderStatus.hasGeminiKey ||
+                      aiProviderStatus.hasOpenAiKey ||
+                      aiProviderStatus.hasGroqKey
+                        ? `${[
+                            aiProviderStatus.hasGeminiKey ? 'Gemini' : null,
+                            aiProviderStatus.hasOpenAiKey ? 'OpenAI' : null,
+                            aiProviderStatus.hasGroqKey ? 'Groq' : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' + ')} Ready`
                         : 'No Key Configured'}
                     </span>
                   )}
                 </div>
-                {(() => {
-                  const presetIds = new Set(aiModels.map((m) => m.id));
-                  const isCustomOpenRouter =
-                    customSlugOpen || (aiModel !== 'auto' && !presetIds.has(aiModel));
-                  const selectValue = isCustomOpenRouter ? 'openrouter:custom' : aiModel;
-                  return (
-                    <div className="space-y-1.5">
-                      <select
-                        id="ai-model-select"
-                        value={selectValue}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          if (val === 'openrouter:custom') {
-                            setCustomSlugOpen(true);
-                            const existingSlug = aiModel.startsWith('openrouter:')
-                              ? aiModel.slice('openrouter:'.length)
-                              : 'google/gemini-2.5-pro';
-                            setCustomSlugInput(existingSlug);
-                          } else {
-                            setCustomSlugOpen(false);
-                            onAiModelChange(val);
-                          }
-                        }}
-                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
-                      >
-                        <option value="auto">Auto (Best Available)</option>
-                        <optgroup label="Gemini API">
-                          {aiModels
-                            .filter((m) => m.provider === 'gemini')
-                            .map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label}
-                              </option>
-                            ))}
-                        </optgroup>
-                        <optgroup label="OpenRouter">
-                          {aiModels
-                            .filter((m) => m.provider === 'openrouter')
-                            .map((m) => (
-                              <option key={m.id} value={m.id}>
-                                {m.label}
-                              </option>
-                            ))}
-                          <option value="openrouter:custom">
-                            OpenRouter · Custom Model ID...
+                <select
+                  id="ai-model-select"
+                  value={aiModels.some((m) => m.id === aiModel) ? aiModel : 'auto'}
+                  onChange={(e) => onAiModelChange(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
+                >
+                  <option value="auto">Auto (Best Per-Task AI)</option>
+                  {(['gemini', 'openai', 'groq'] as const).map((providerKey) => {
+                    const providerModels = aiModels.filter((m) => m.provider === providerKey);
+                    if (providerModels.length === 0) return null;
+                    const groupLabel =
+                      providerKey === 'gemini'
+                        ? 'Gemini API'
+                        : providerKey === 'openai'
+                          ? 'OpenAI'
+                          : 'Groq';
+                    return (
+                      <optgroup key={providerKey} label={groupLabel}>
+                        {providerModels.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
                           </option>
-                        </optgroup>
-                      </select>
-                      {isCustomOpenRouter && (
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="text"
-                            aria-label="Custom OpenRouter model ID"
-                            value={customSlugInput}
-                            onChange={(e) => setCustomSlugInput(e.target.value)}
-                            placeholder="e.g. google/gemini-2.5-pro"
-                            className="flex-1 min-w-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs font-mono text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const cleaned = customSlugInput.trim().replace(/^openrouter:/, '');
-                              if (cleaned) {
-                                onAiModelChange(`openrouter:${cleaned}`);
-                                setCustomSlugOpen(false);
-                              }
-                            }}
-                            className="px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold cursor-pointer shrink-0"
-                          >
-                            Apply
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </select>
               </div>
             )}
 
