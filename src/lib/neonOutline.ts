@@ -1,4 +1,6 @@
-import { CaptionSize, NeonOutlineConfig, NeonOutlineFontFamily } from '../types';
+import type { CaptionSize, CaptionWord, NeonOutlineConfig, NeonOutlineFontFamily } from '../types.ts';
+
+export type DualLinePreset = 'neon-outline' | 'cinematic-neon';
 
 export const DEFAULT_NEON_OUTLINE_CONFIG: Required<NeonOutlineConfig> = {
   fontFamily: 'Liberation Sans',
@@ -17,6 +19,29 @@ export const DEFAULT_NEON_OUTLINE_CONFIG: Required<NeonOutlineConfig> = {
   outlinedSecondLine: true,
   progressiveReveal: true,
   neonGlow: true,
+  cinematicBackdrop: false,
+  backdropIntensity: 0.78,
+};
+
+export const DEFAULT_CINEMATIC_NEON_CONFIG: Required<NeonOutlineConfig> = {
+  fontFamily: 'Liberation Sans',
+  fontSize: 1.04,
+  fontWeight: 'extrabold',
+  letterSpacing: 0.08,
+  textColor: '#FFFFFF',
+  outlineColor: '#39FF14',
+  outlineThickness: 1.4,
+  glowIntensity: 1.25,
+  glowRadius: 16,
+  lineSpacing: 8,
+  animationSpeed: 1.0,
+  animationDuration: 3.5,
+  solidFirstLine: true,
+  outlinedSecondLine: false,
+  progressiveReveal: true,
+  neonGlow: true,
+  cinematicBackdrop: true,
+  backdropIntensity: 0.78,
 };
 
 const VALID_FONTS: NeonOutlineFontFamily[] = [
@@ -44,33 +69,42 @@ function sanitizeHexColor(v: unknown, fallback: string): string {
   return fallback;
 }
 
-export function resolveNeonOutlineConfig(cfg?: Partial<NeonOutlineConfig> | null): Required<NeonOutlineConfig> {
+export function resolveNeonOutlineConfig(
+  cfg?: Partial<NeonOutlineConfig> | null,
+  preset: DualLinePreset = 'neon-outline'
+): Required<NeonOutlineConfig> {
+  const defaults = preset === 'cinematic-neon' ? DEFAULT_CINEMATIC_NEON_CONFIG : DEFAULT_NEON_OUTLINE_CONFIG;
   const c = cfg || {};
   const fontFamily = VALID_FONTS.includes(c.fontFamily as NeonOutlineFontFamily)
     ? (c.fontFamily as NeonOutlineFontFamily)
-    : DEFAULT_NEON_OUTLINE_CONFIG.fontFamily;
+    : defaults.fontFamily;
   const fontWeight =
     c.fontWeight === 'medium' || c.fontWeight === 'bold' || c.fontWeight === 'extrabold'
       ? c.fontWeight
-      : DEFAULT_NEON_OUTLINE_CONFIG.fontWeight;
+      : defaults.fontWeight;
 
   return {
     fontFamily,
-    fontSize: clampNum(c.fontSize, 0.65, 1.6, DEFAULT_NEON_OUTLINE_CONFIG.fontSize),
+    fontSize: clampNum(c.fontSize, 0.65, 1.6, defaults.fontSize),
     fontWeight,
-    letterSpacing: clampNum(c.letterSpacing, -0.02, 0.25, DEFAULT_NEON_OUTLINE_CONFIG.letterSpacing),
-    textColor: sanitizeHexColor(c.textColor, DEFAULT_NEON_OUTLINE_CONFIG.textColor),
-    outlineColor: sanitizeHexColor(c.outlineColor, DEFAULT_NEON_OUTLINE_CONFIG.outlineColor),
-    outlineThickness: clampNum(c.outlineThickness, 0.5, 4.5, DEFAULT_NEON_OUTLINE_CONFIG.outlineThickness),
-    glowIntensity: clampNum(c.glowIntensity, 0, 2.0, DEFAULT_NEON_OUTLINE_CONFIG.glowIntensity),
-    glowRadius: clampNum(c.glowRadius, 0, 32, DEFAULT_NEON_OUTLINE_CONFIG.glowRadius),
-    lineSpacing: clampNum(c.lineSpacing, -4, 36, DEFAULT_NEON_OUTLINE_CONFIG.lineSpacing),
-    animationSpeed: clampNum(c.animationSpeed, 0.5, 2.0, DEFAULT_NEON_OUTLINE_CONFIG.animationSpeed),
-    animationDuration: clampNum(c.animationDuration, 1.5, 6.0, DEFAULT_NEON_OUTLINE_CONFIG.animationDuration),
-    solidFirstLine: c.solidFirstLine !== false,
-    outlinedSecondLine: c.outlinedSecondLine !== false,
-    progressiveReveal: c.progressiveReveal !== false,
-    neonGlow: c.neonGlow !== false,
+    letterSpacing: clampNum(c.letterSpacing, -0.02, 0.25, defaults.letterSpacing),
+    textColor: sanitizeHexColor(c.textColor, defaults.textColor),
+    outlineColor: sanitizeHexColor(c.outlineColor, defaults.outlineColor),
+    outlineThickness: clampNum(c.outlineThickness, 0.5, 4.5, defaults.outlineThickness),
+    glowIntensity: clampNum(c.glowIntensity, 0, 2.0, defaults.glowIntensity),
+    glowRadius: clampNum(c.glowRadius, 0, 32, defaults.glowRadius),
+    lineSpacing: clampNum(c.lineSpacing, -4, 36, defaults.lineSpacing),
+    animationSpeed: clampNum(c.animationSpeed, 0.5, 2.0, defaults.animationSpeed),
+    animationDuration: clampNum(c.animationDuration, 1.5, 6.0, defaults.animationDuration),
+    solidFirstLine: typeof c.solidFirstLine === 'boolean' ? c.solidFirstLine : defaults.solidFirstLine,
+    outlinedSecondLine:
+      typeof c.outlinedSecondLine === 'boolean' ? c.outlinedSecondLine : defaults.outlinedSecondLine,
+    progressiveReveal:
+      typeof c.progressiveReveal === 'boolean' ? c.progressiveReveal : defaults.progressiveReveal,
+    neonGlow: typeof c.neonGlow === 'boolean' ? c.neonGlow : defaults.neonGlow,
+    cinematicBackdrop:
+      typeof c.cinematicBackdrop === 'boolean' ? c.cinematicBackdrop : defaults.cinematicBackdrop,
+    backdropIntensity: clampNum(c.backdropIntensity, 0.2, 1.0, defaults.backdropIntensity),
   };
 }
 
@@ -138,8 +172,6 @@ export function splitBeatIntoTwoLines(beat: {
     return { line1: words[0], line2: words[1] };
   }
 
-  // Since line2 is ~1.5x larger than line1, visual equilibrium places slightly more chars on line1
-  // (~58% chars on line1, ~42% punchy phrase on line2) with a natural bonus for punctuation breaks.
   let bestIdx = Math.ceil(words.length * 0.55);
   let bestScore = Infinity;
 
@@ -191,7 +223,6 @@ export function wrapNeonLine(text: string, maxCharsPerLine: number): string[] {
   if (current) lines.push(current);
 
   if (lines.length > 2) {
-    // Merge cleanly into balanced 2 lines if slight overflow caused 3 lines
     const half = Math.ceil(words.length / 2);
     return [words.slice(0, half).join(' '), words.slice(half).join(' ')];
   }
@@ -224,8 +255,9 @@ export function computeNeonOutlineMetrics(params: {
   captionSize: CaptionSize;
   line1: string;
   line2: string;
+  preset?: DualLinePreset;
 }): NeonOutlineMetrics {
-  const { width, height, cfg, captionSize, line1, line2 } = params;
+  const { width, height, cfg, captionSize, line1, line2, preset = 'neon-outline' } = params;
   const safeW = Math.max(160, width);
   const safeH = Math.max(160, height);
 
@@ -236,10 +268,11 @@ export function computeNeonOutlineMetrics(params: {
   const sizeMult = captionSize === 'sm' ? 0.84 : captionSize === 'lg' ? 1.22 : 1.0;
 
   const weightBonus = cfg.fontWeight === 'extrabold' ? 1.04 : 1.0;
-  const baseL1 = 33 * scaleFactor * sizeMult * cfg.fontSize * weightBonus;
-  const baseL2 = 50 * scaleFactor * sizeMult * cfg.fontSize * weightBonus;
+  const isCinematic = preset === 'cinematic-neon';
+  const baseL1 = (isCinematic ? 40 : 33) * scaleFactor * sizeMult * cfg.fontSize * weightBonus;
+  const baseL2 = (isCinematic ? 45 : 50) * scaleFactor * sizeMult * cfg.fontSize * weightBonus;
 
-  const safeMaxW = safeW * 0.84;
+  const safeMaxW = safeW * (isCinematic ? 0.86 : 0.84);
 
   const fitLine = (text: string, targetFontPx: number): { fontPx: number; lines: string[]; letterPx: number } => {
     if (!text) return { fontPx: targetFontPx, lines: [], letterPx: targetFontPx * cfg.letterSpacing };
@@ -266,7 +299,6 @@ export function computeNeonOutlineMetrics(params: {
       };
     }
 
-    // Wrap cleanly at word boundaries without shrinking text too tiny
     const wrappedFont = targetFontPx * 0.86;
     const maxChars = Math.max(
       8,
@@ -286,21 +318,28 @@ export function computeNeonOutlineMetrics(params: {
   const l1Fit = fitLine(line1, baseL1);
   const l2Fit = fitLine(line2, baseL2);
 
-  // Keep Line 2 strictly larger than Line 1 whenever both exist
   let l1FontPx = l1Fit.fontPx;
   let l2FontPx = l2Fit.fontPx;
-  if (l1Fit.lines.length > 0 && l2Fit.lines.length > 0 && l2FontPx < l1FontPx * 1.18) {
-    l1FontPx = Math.min(l1FontPx, l2FontPx / 1.28);
+  if (l1Fit.lines.length > 0 && l2Fit.lines.length > 0) {
+    if (isCinematic) {
+      // Keep both lines cohesive & bold, with Line 2 matching or slightly leading Line 1
+      if (l2FontPx < l1FontPx * 0.98) {
+        l1FontPx = Math.min(l1FontPx, l2FontPx * 1.02);
+      }
+    } else if (l2FontPx < l1FontPx * 1.18) {
+      // Keep Line 2 strictly larger than Line 1 for Neon Outline Kinetic preset
+      l1FontPx = Math.min(l1FontPx, l2FontPx / 1.28);
+    }
   }
 
   const strokePx = Math.max(0.45, cfg.outlineThickness * resScale);
-  // CSS -webkit-text-stroke draws centered on path, so slightly bump minimum for crisp subpixel rendering on 1x displays
   const previewStrokePx = Math.max(0.75, strokePx);
   const glowRadiusPx = cfg.glowRadius * resScale;
   const lineSpacingPx = cfg.lineSpacing * resScale;
 
-  const l1BlockHeight = l1Fit.lines.length > 0 ? l1Fit.lines.length * l1FontPx * 1.12 : 0;
-  const l2BlockHeight = l2Fit.lines.length > 0 ? l2Fit.lines.length * l2FontPx * 1.12 : 0;
+  const lineHMult = isCinematic ? 1.08 : 1.12;
+  const l1BlockHeight = l1Fit.lines.length > 0 ? l1Fit.lines.length * l1FontPx * lineHMult : 0;
+  const l2BlockHeight = l2Fit.lines.length > 0 ? l2Fit.lines.length * l2FontPx * lineHMult : 0;
   const activeGap = l1BlockHeight > 0 && l2BlockHeight > 0 ? lineSpacingPx : 0;
   const totalHeight = l1BlockHeight + activeGap + l2BlockHeight;
 
@@ -345,7 +384,6 @@ export function getNeonOutlineTimeline(
   const safeBeatDur = Math.max(0.6, beatDuration);
   const total = safeBeatDur < targetCycle ? safeBeatDur : targetCycle;
 
-  // Exact reference proportions: 0-0.7 | 0.7-1.3 | 1.3-1.8 | 1.8-2.8 | 2.8-3.5 (over 3.5s)
   const aEnd = total * (0.7 / 3.5);
   const bEnd = total * (1.3 / 3.5);
   const cEnd = total * (1.8 / 3.5);
@@ -434,7 +472,6 @@ export function evaluateNeonOutlineFrame(params: {
       : 0;
   const exitAlpha = Math.max(0, 1 - exitProgress);
 
-  // Phase B: Line 1 L->R progressive reveal + subtle brightness/glow ramp
   const bSpan = Math.max(0.05, tl.bEnd - tl.bStart);
   const bProgress = Math.min(1, Math.max(0, (relTime - tl.bStart) / bSpan));
   const l1BaseAlpha = cfg.progressiveReveal ? 1 : easeOutCubic(bProgress);
@@ -453,7 +490,6 @@ export function evaluateNeonOutlineFrame(params: {
     }
   }
 
-  // Phase C: Line 2 L->R progressive outline reveal + subtle white glow
   const cSpan = Math.max(0.05, tl.cEnd - tl.cStart);
   const cProgress =
     relTime < tl.cStart ? 0 : Math.min(1, Math.max(0, (relTime - tl.cStart) / cSpan));
@@ -497,5 +533,256 @@ export function evaluateNeonOutlineFrame(params: {
     l2LineAlpha: l2BaseAlpha * exitAlpha,
     l2GlowFactor: l2GlowRamp * exitAlpha * cfg.glowIntensity,
     l2CharAlphas,
+  };
+}
+
+export interface CinematicWordWindow {
+  word: string;
+  subLineIdx: number;
+  wordIdxInSubLine: number;
+  startSec: number; // relative to beat.start
+  endSec: number; // relative to beat.start (fade-in complete)
+}
+
+export interface CinematicWordRenderState extends CinematicWordWindow {
+  alpha: number; // 0..1
+  glowFactor: number; // 0..1.35 * glowIntensity
+}
+
+export interface CinematicNeonTimeline {
+  beatDuration: number;
+  exitStart: number;
+  exitEnd: number;
+  l1Windows: CinematicWordWindow[];
+  l2Windows: CinematicWordWindow[];
+}
+
+export interface CinematicNeonFrameState {
+  visible: boolean;
+  timeline: CinematicNeonTimeline;
+  exitAlpha: number;
+  l1Words: CinematicWordRenderState[];
+  l2Words: CinematicWordRenderState[];
+}
+
+function splitWrappedSublinesToWords(
+  subLines: string[]
+): Array<{ word: string; subLineIdx: number; wordIdxInSubLine: number }> {
+  const out: Array<{ word: string; subLineIdx: number; wordIdxInSubLine: number }> = [];
+  subLines.forEach((sub, sIdx) => {
+    const tokens = sub.trim().split(/\s+/).filter(Boolean);
+    tokens.forEach((w, wIdx) => {
+      out.push({ word: w, subLineIdx: sIdx, wordIdxInSubLine: wIdx });
+    });
+  });
+  return out;
+}
+
+/**
+ * Computes word-by-word reveal timestamps for Cinematic Neon Dual-Line,
+ * synchronized to speech word timestamps (beat.words) when available.
+ */
+export function getCinematicNeonWordTimeline(params: {
+  beatStart: number;
+  beatEnd: number;
+  words?: CaptionWord[];
+  l1Lines: string[];
+  l2Lines: string[];
+  cfg: Required<NeonOutlineConfig>;
+}): CinematicNeonTimeline {
+  const { beatStart, beatEnd, words, l1Lines, l2Lines, cfg } = params;
+  const beatDuration = Math.max(0.28, beatEnd - beatStart);
+  const speed = Math.max(0.5, Math.min(2.0, cfg.animationSpeed));
+
+  const exitDur = Math.min(0.34, Math.max(0.14, beatDuration * 0.14));
+  const exitEnd = beatDuration;
+  const exitStart = Math.max(beatDuration * 0.42, exitEnd - exitDur);
+  const maxFade = Math.max(0.08, Math.min(0.36, exitStart * 0.35));
+  const wordFadeDur = clampNum(0.22 / speed, 0.08, maxFade, 0.18);
+  const revealBudgetEnd = Math.max(0.12, exitStart - Math.min(0.18, beatDuration * 0.1));
+  const maxWordStart = Math.max(0.05, revealBudgetEnd - wordFadeDur * 0.65);
+
+  const l1Tokens = splitWrappedSublinesToWords(l1Lines);
+  const l2Tokens = splitWrappedSublinesToWords(l2Lines);
+  const totalWords = l1Tokens.length + l2Tokens.length;
+
+  const l1Windows: CinematicWordWindow[] = [];
+  const l2Windows: CinematicWordWindow[] = [];
+
+  if (totalWords === 0) {
+    return { beatDuration, exitStart, exitEnd, l1Windows, l2Windows };
+  }
+
+  if (!cfg.progressiveReveal) {
+    const l1Start = 0.02;
+    const l2Start = l1Tokens.length > 0 ? Math.min(maxWordStart, Math.max(0.14, 0.22 / speed)) : 0.02;
+    for (const tok of l1Tokens) {
+      l1Windows.push({ ...tok, startSec: l1Start, endSec: l1Start + wordFadeDur });
+    }
+    for (const tok of l2Tokens) {
+      l2Windows.push({ ...tok, startSec: l2Start, endSec: l2Start + wordFadeDur });
+    }
+    return { beatDuration, exitStart, exitEnd, l1Windows, l2Windows };
+  }
+
+  const validSpeechWords = Array.isArray(words)
+    ? words.filter((w) => w && Number.isFinite(w.start) && Number.isFinite(w.end))
+    : [];
+
+  const starts: number[] = [];
+
+  if (validSpeechWords.length >= 2) {
+    // Synchronize directly with speech word timestamps while clamping cleanly inside the beat hold window
+    for (let i = 0; i < totalWords; i++) {
+      const mappedIdx =
+        totalWords === validSpeechWords.length
+          ? i
+          : Math.min(
+              validSpeechWords.length - 1,
+              Math.floor((i / Math.max(1, totalWords)) * validSpeechWords.length)
+            );
+      const rawRel = validSpeechWords[mappedIdx].start - beatStart;
+      starts.push(clampNum(rawRel, 0.01, maxWordStart, 0.02));
+    }
+
+    // Ensure monotonic progression and gentle overlap so words reveal legibly
+    for (let i = 1; i < starts.length; i++) {
+      const minStep = Math.min(0.045, maxWordStart / Math.max(2, totalWords * 1.4));
+      if (starts[i] < starts[i - 1] + minStep) {
+        starts[i] = Math.min(maxWordStart, starts[i - 1] + minStep);
+      }
+    }
+
+    // Ensure Line 2 starts right after Line 1 has begun/progressed cleanly
+    if (l1Tokens.length > 0 && l2Tokens.length > 0) {
+      const l2Idx = l1Tokens.length;
+      const minL2Start = Math.min(
+        maxWordStart * 0.85,
+        Math.max(starts[l1Tokens.length - 1] * 0.85, starts[0] + 0.14 / speed)
+      );
+      if (starts[l2Idx] < minL2Start) {
+        starts[l2Idx] = minL2Start;
+        for (let j = l2Idx + 1; j < starts.length; j++) {
+          const minStep = Math.min(0.045, maxWordStart / Math.max(2, totalWords * 1.4));
+          starts[j] = Math.min(maxWordStart, Math.max(starts[j], starts[j - 1] + minStep));
+        }
+      }
+    }
+  } else {
+    // Proportional speech cadence fallback when word timestamps are not present
+    const targetDurationScale = clampNum(
+      (cfg.animationDuration / 3.5) / speed,
+      0.45,
+      1.6,
+      1.0
+    );
+    const activeRevealWindow = Math.min(maxWordStart, Math.max(0.28, beatDuration * 0.56 * targetDurationScale));
+    const l1Weight = l1Tokens.length;
+    const l2Weight = l2Tokens.length;
+    const l1Share =
+      l1Weight === 0
+        ? 0
+        : l2Weight === 0
+        ? 1
+        : clampNum(l1Weight / (l1Weight + l2Weight * 1.05), 0.34, 0.62, 0.5);
+
+    const l1End = l1Weight > 0 ? Math.max(0.1, activeRevealWindow * l1Share) : 0.02;
+    const l2Start = l1Weight > 0 ? Math.max(0.12, l1End * 0.78) : 0.02;
+    const l2End = Math.max(l2Start + 0.08, activeRevealWindow);
+
+    for (let i = 0; i < l1Tokens.length; i++) {
+      const frac = l1Tokens.length <= 1 ? 0 : i / Math.max(1, l1Tokens.length);
+      starts.push(0.02 + frac * Math.max(0.04, l1End - 0.02));
+    }
+    for (let j = 0; j < l2Tokens.length; j++) {
+      const frac = l2Tokens.length <= 1 ? 0 : j / Math.max(1, l2Tokens.length);
+      starts.push(l2Start + frac * Math.max(0.04, l2End - l2Start));
+    }
+  }
+
+  l1Tokens.forEach((tok, idx) => {
+    const s = starts[idx] ?? 0.02;
+    const e = Math.min(exitStart - 0.02, s + wordFadeDur);
+    l1Windows.push({
+      ...tok,
+      startSec: s,
+      endSec: Math.max(s + 0.06, e),
+    });
+  });
+
+  l2Tokens.forEach((tok, idx) => {
+    const s = starts[l1Tokens.length + idx] ?? 0.16;
+    const e = Math.min(exitStart - 0.02, s + wordFadeDur);
+    l2Windows.push({
+      ...tok,
+      startSec: s,
+      endSec: Math.max(s + 0.06, e),
+    });
+  });
+
+  return { beatDuration, exitStart, exitEnd, l1Windows, l2Windows };
+}
+
+export function evaluateCinematicNeonFrame(params: {
+  relTime: number;
+  beatStart: number;
+  beatEnd: number;
+  words?: CaptionWord[];
+  l1Lines: string[];
+  l2Lines: string[];
+  cfg: Required<NeonOutlineConfig>;
+}): CinematicNeonFrameState {
+  const { relTime, beatStart, beatEnd, words, l1Lines, l2Lines, cfg } = params;
+  const timeline = getCinematicNeonWordTimeline({
+    beatStart,
+    beatEnd,
+    words,
+    l1Lines,
+    l2Lines,
+    cfg,
+  });
+
+  if (relTime < 0 || relTime >= timeline.exitEnd) {
+    return {
+      visible: false,
+      timeline,
+      exitAlpha: 0,
+      l1Words: timeline.l1Windows.map((w) => ({ ...w, alpha: 0, glowFactor: 0 })),
+      l2Words: timeline.l2Windows.map((w) => ({ ...w, alpha: 0, glowFactor: 0 })),
+    };
+  }
+
+  const exitAlpha =
+    relTime >= timeline.exitStart
+      ? Math.max(
+          0,
+          1 -
+            easeInOutQuad(
+              (relTime - timeline.exitStart) /
+                Math.max(0.04, timeline.exitEnd - timeline.exitStart)
+            )
+        )
+      : 1;
+
+  const evalWord = (w: CinematicWordWindow): CinematicWordRenderState => {
+    if (relTime < w.startSec) {
+      return { ...w, alpha: 0, glowFactor: 0 };
+    }
+    const span = Math.max(0.04, w.endSec - w.startSec);
+    const rawP = Math.min(1, Math.max(0, (relTime - w.startSec) / span));
+    const alpha = easeOutCubic(rawP) * exitAlpha;
+    // Subtle glow activation pulse as each word fades in, settling to crisp steady neon halo
+    const activationBoost =
+      rawP < 1 ? 0.55 + 0.72 * Math.sin(rawP * Math.PI * 0.78) : 1.0;
+    const glowFactor = (cfg.neonGlow ? activationBoost * cfg.glowIntensity : 0) * alpha;
+    return { ...w, alpha, glowFactor };
+  };
+
+  return {
+    visible: exitAlpha > 0.01,
+    timeline,
+    exitAlpha,
+    l1Words: timeline.l1Windows.map(evalWord),
+    l2Words: timeline.l2Windows.map(evalWord),
   };
 }

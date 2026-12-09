@@ -27,6 +27,7 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  AiEditStyle,
   AiModelOption,
   AiRewriteOption,
   AiRewriteTone,
@@ -66,6 +67,7 @@ import {
   WatermarkPosition,
 } from '../types';
 import {
+  DEFAULT_CINEMATIC_NEON_CONFIG,
   DEFAULT_NEON_OUTLINE_CONFIG,
   resolveNeonOutlineConfig,
   splitBeatIntoTwoLines,
@@ -79,10 +81,12 @@ import {
   SubtitleUploadTimingMode,
 } from '../utils/format';
 import { ClipPlayer } from './ClipPlayer';
+import { AutoEditTimeline } from './AutoEditTimeline';
 import { AreaCropModal } from './AreaCropModal';
 import { apiUrl } from '../lib/api';
 import { downloadExportFile } from '../lib/download';
 import { describePresetSettings } from '../lib/presets';
+import { AI_EDIT_STYLES } from '../lib/autoEditTimeline';
 import { SFX_BY_ID, SFX_CATALOG } from '../data/sfxLibrary';
 
 interface StudioWorkspaceProps {
@@ -127,6 +131,10 @@ interface StudioWorkspaceProps {
     mode: 'polish' | 'custom',
     instruction?: string
   ) => Promise<string | null>;
+  onAutoEditClip?: (
+    clip: ClipCandidate,
+    style: AiEditStyle
+  ) => Promise<{ summary: string; decisionsCount: number } | null>;
   onExportClip: (
     clip: ClipCandidate,
     quality: ExportQuality,
@@ -211,6 +219,7 @@ export function StudioWorkspace({
   onAiTrimClip,
   onAiRewriteClip,
   onAiEditClip,
+  onAutoEditClip,
   onExportClip,
   onReanalyzeProject,
   onSwitchVideoMode,
@@ -274,6 +283,12 @@ export function StudioWorkspace({
   const [presetNameInput, setPresetNameInput] = useState('');
   const [isSavingPreset, setIsSavingPreset] = useState(false);
   const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
+  const [selectedAutoEditStyle, setSelectedAutoEditStyle] = useState<AiEditStyle>(
+    videoMode === 'streamer' ? 'streamer-reaction' : 'viral-podcast'
+  );
+  const [isRunningAutoEdit, setIsRunningAutoEdit] = useState(false);
+  const [autoEditStatusNote, setAutoEditStatusNote] = useState<string | null>(null);
+  const [selectedDecisionId, setSelectedDecisionId] = useState<string | null>(null);
 
   const sortedClips = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -338,6 +353,7 @@ export function StudioWorkspace({
       sfe: activeClip.sfxEnabled,
       sfv: activeClip.sfxVolume,
       sfc: activeClip.sfxCues,
+      aed: activeClip.aiEditDecisions,
     });
   }, [activeClip, exportQuality]);
 
@@ -583,6 +599,31 @@ export function StudioWorkspace({
     }
   };
 
+  useEffect(() => {
+    if (activeClip?.aiEditStyle) {
+      setSelectedAutoEditStyle(activeClip.aiEditStyle);
+    }
+    setSelectedDecisionId(null);
+  }, [activeClip?.id, activeClip?.aiEditStyle]);
+
+  const handleRunAutoEdit = async (styleOverride?: AiEditStyle) => {
+    if (!activeClip || !onAutoEditClip || isRunningAutoEdit) return;
+    const style = styleOverride || selectedAutoEditStyle;
+    setSelectedAutoEditStyle(style);
+    setIsRunningAutoEdit(true);
+    setAutoEditStatusNote(null);
+    try {
+      const res = await onAutoEditClip(activeClip, style);
+      if (res) {
+        setAutoEditStatusNote(
+          `${res.decisionsCount} editing decisions applied. ${res.summary}`
+        );
+      }
+    } finally {
+      setIsRunningAutoEdit(false);
+    }
+  };
+
   const addSfxAtPlayhead = (sfxId: SfxId, explicitFlash?: FlashColor) => {
     if (!activeClip) return;
     previewSfx(sfxId);
@@ -736,19 +777,33 @@ export function StudioWorkspace({
     { id: 'glow-sweep', label: 'Neon Glow' },
     { id: 'flip-in', label: 'Snap Rise' },
     { id: 'neon-outline', label: 'Neon Outline Kinetic Typography' },
+    { id: 'cinematic-neon', label: 'Cinematic Neon Dual-Line' },
     { id: 'none', label: 'Static (Off)' },
   ];
 
   const selectCaptionAnimation = (animId: CaptionAnimation) => {
-    if (animId === 'neon-outline') {
+    if (animId === 'cinematic-neon') {
+      const keepExisting = activeClip.captionAnimation === 'cinematic-neon';
+      onUpdateClip(activeClip.id, {
+        captionAnimation: 'cinematic-neon',
+        captionPosition: keepExisting ? activeClip.captionPosition : 'middle',
+        captionMode: 'phrase',
+        neonOutlineConfig: keepExisting
+          ? resolveNeonOutlineConfig(activeClip.neonOutlineConfig, 'cinematic-neon')
+          : { ...DEFAULT_CINEMATIC_NEON_CONFIG },
+      });
+    } else if (animId === 'neon-outline') {
+      const comingFromCinematic = activeClip.captionAnimation === 'cinematic-neon';
       onUpdateClip(activeClip.id, {
         captionAnimation: 'neon-outline',
         captionPosition: 'middle',
         captionMode: 'phrase',
-        neonOutlineConfig: {
-          ...DEFAULT_NEON_OUTLINE_CONFIG,
-          ...(activeClip.neonOutlineConfig || {}),
-        },
+        neonOutlineConfig: comingFromCinematic
+          ? { ...DEFAULT_NEON_OUTLINE_CONFIG }
+          : {
+              ...DEFAULT_NEON_OUTLINE_CONFIG,
+              ...(activeClip.neonOutlineConfig || {}),
+            },
       });
     } else {
       onUpdateClip(activeClip.id, { captionAnimation: animId });
@@ -756,40 +811,53 @@ export function StudioWorkspace({
   };
 
   const updateNeonOutline = (patch: Partial<NeonOutlineConfig>) => {
-    const merged = resolveNeonOutlineConfig({
-      ...(activeClip.neonOutlineConfig || {}),
-      ...patch,
-    });
+    const preset =
+      activeClip.captionAnimation === 'cinematic-neon' ? 'cinematic-neon' : 'neon-outline';
+    const merged = resolveNeonOutlineConfig(
+      {
+        ...(activeClip.neonOutlineConfig || {}),
+        ...patch,
+      },
+      preset
+    );
     onUpdateClip(activeClip.id, { neonOutlineConfig: merged });
   };
 
   const renderNeonOutlineControls = () => {
-    if (activeClip.captionStyle === 'none' || activeClip.captionAnimation !== 'neon-outline') {
+    const isDualNeon =
+      activeClip.captionAnimation === 'neon-outline' ||
+      activeClip.captionAnimation === 'cinematic-neon';
+    if (activeClip.captionStyle === 'none' || !isDualNeon) {
       return null;
     }
-    const cfg = resolveNeonOutlineConfig(activeClip.neonOutlineConfig);
+    const isCinematic = activeClip.captionAnimation === 'cinematic-neon';
+    const presetKey = isCinematic ? 'cinematic-neon' : 'neon-outline';
+    const presetDefaults = isCinematic
+      ? DEFAULT_CINEMATIC_NEON_CONFIG
+      : DEFAULT_NEON_OUTLINE_CONFIG;
+    const cfg = resolveNeonOutlineConfig(activeClip.neonOutlineConfig, presetKey);
     return (
       <div className="rounded-lg border border-zinc-200 bg-zinc-50 p-3 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-zinc-950">
-            Neon Outline Kinetic Settings
+            {isCinematic ? 'Cinematic Neon Dual-Line Settings' : 'Neon Outline Kinetic Settings'}
           </span>
           <button
             type="button"
-            onClick={() => updateNeonOutline(DEFAULT_NEON_OUTLINE_CONFIG)}
+            onClick={() => updateNeonOutline(presetDefaults)}
             className="text-[11px] font-medium text-zinc-500 hover:text-zinc-950 cursor-pointer"
           >
             Reset Defaults
           </button>
         </div>
 
-        {/* 4 Core Toggles */}
+        {/* Core Toggles */}
         <div className="grid grid-cols-2 gap-1.5">
           {(
             [
               { key: 'solidFirstLine', label: 'Solid First Line' },
-              { key: 'outlinedSecondLine', label: 'Outlined Second Line' },
-              { key: 'progressiveReveal', label: 'Progressive Reveal' },
+              { key: 'outlinedSecondLine', label: isCinematic ? 'Outlined Line 2' : 'Outlined Second Line' },
+              { key: 'progressiveReveal', label: isCinematic ? 'Word-by-Word Reveal' : 'Progressive Reveal' },
               { key: 'neonGlow', label: 'Neon Glow' },
             ] as const
           ).map((tg) => {
@@ -811,6 +879,21 @@ export function StudioWorkspace({
               </button>
             );
           })}
+          {isCinematic && (
+            <button
+              type="button"
+              aria-pressed={cfg.cinematicBackdrop}
+              onClick={() => updateNeonOutline({ cinematicBackdrop: !cfg.cinematicBackdrop })}
+              className={`col-span-2 py-1.5 px-2 rounded border text-[11px] font-medium flex items-center justify-between gap-1.5 cursor-pointer transition-colors ${
+                cfg.cinematicBackdrop
+                  ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                  : 'bg-white text-zinc-600 border-zinc-200 hover:border-zinc-400'
+              }`}
+            >
+              <span className="truncate">Smoky Ember Backdrop &amp; Particles</span>
+              <span className="font-mono text-[10px]">{cfg.cinematicBackdrop ? 'ON' : 'OFF'}</span>
+            </button>
+          )}
         </div>
 
         {/* Font Family & Weight */}
@@ -867,10 +950,12 @@ export function StudioWorkspace({
           </div>
         </div>
 
-        {/* Text Color & Outline Color */}
+        {/* Line 1 Color & Line 2 Color */}
         <div className="grid grid-cols-2 gap-2">
           <label className="space-y-1">
-            <span className="block text-[11px] font-medium text-zinc-600">Text Color</span>
+            <span className="block text-[11px] font-medium text-zinc-600">
+              {isCinematic ? 'Line 1 Color' : 'Text Color'}
+            </span>
             <div className="flex items-center gap-1.5 rounded border border-zinc-200 bg-white px-2 py-1">
               <input
                 type="color"
@@ -882,7 +967,9 @@ export function StudioWorkspace({
             </div>
           </label>
           <label className="space-y-1">
-            <span className="block text-[11px] font-medium text-zinc-600">Outline Color</span>
+            <span className="block text-[11px] font-medium text-zinc-600">
+              {isCinematic ? 'Line 2 Color' : 'Outline Color'}
+            </span>
             <div className="flex items-center gap-1.5 rounded border border-zinc-200 bg-white px-2 py-1">
               <input
                 type="color"
@@ -995,7 +1082,7 @@ export function StudioWorkspace({
 
           <label className="space-y-0.5">
             <div className="flex justify-between text-zinc-600">
-              <span>Anim Speed</span>
+              <span>{isCinematic ? 'Reveal Speed' : 'Anim Speed'}</span>
               <span className="font-mono tabular-nums">{cfg.animationSpeed.toFixed(2)}x</span>
             </div>
             <input
@@ -1009,21 +1096,39 @@ export function StudioWorkspace({
             />
           </label>
 
-          <label className="space-y-0.5">
-            <div className="flex justify-between text-zinc-600">
-              <span>Anim Duration</span>
-              <span className="font-mono tabular-nums">{cfg.animationDuration.toFixed(1)}s</span>
-            </div>
-            <input
-              type="range"
-              min={1.5}
-              max={6.0}
-              step={0.1}
-              value={cfg.animationDuration}
-              onChange={(e) => updateNeonOutline({ animationDuration: Number(e.target.value) })}
-              className="w-full accent-zinc-950"
-            />
-          </label>
+          {isCinematic && cfg.cinematicBackdrop ? (
+            <label className="space-y-0.5">
+              <div className="flex justify-between text-zinc-600">
+                <span>Smoky Backdrop</span>
+                <span className="font-mono tabular-nums">{Math.round(cfg.backdropIntensity * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.2}
+                max={1.0}
+                step={0.05}
+                value={cfg.backdropIntensity}
+                onChange={(e) => updateNeonOutline({ backdropIntensity: Number(e.target.value) })}
+                className="w-full accent-zinc-950"
+              />
+            </label>
+          ) : (
+            <label className="space-y-0.5">
+              <div className="flex justify-between text-zinc-600">
+                <span>Anim Duration</span>
+                <span className="font-mono tabular-nums">{cfg.animationDuration.toFixed(1)}s</span>
+              </div>
+              <input
+                type="range"
+                min={1.5}
+                max={6.0}
+                step={0.1}
+                value={cfg.animationDuration}
+                onChange={(e) => updateNeonOutline({ animationDuration: Number(e.target.value) })}
+                className="w-full accent-zinc-950"
+              />
+            </label>
+          )}
         </div>
       </div>
     );
@@ -1362,9 +1467,50 @@ export function StudioWorkspace({
             onTimeUpdate={onTimeUpdate}
             onUpdateClip={(patch) => onUpdateClip(activeClip.id, patch)}
             seekRequest={seekRequest}
-            isRegeneratingAi={isRegeneratingAll}
+            isRegeneratingAi={isRegeneratingAll || isRunningAutoEdit}
           />
         </div>
+
+        {(activeClip.aiEditDecisions && activeClip.aiEditDecisions.length > 0) ||
+        activeClip.aiVideoUnderstanding ? (
+          <AutoEditTimeline
+            clip={activeClip}
+            currentTime={currentTime}
+            onSeekTo={(time) => onSeekTo(time)}
+            onUpdateClip={(patch) => onUpdateClip(activeClip.id, patch)}
+            selectedDecisionId={selectedDecisionId}
+            onSelectDecision={setSelectedDecisionId}
+          />
+        ) : (
+          onAutoEditClip && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-3.5 h-3.5 text-zinc-900 shrink-0" aria-hidden="true" />
+                <span className="text-xs font-semibold text-zinc-950 truncate">
+                  AI Auto Edit Studio
+                </span>
+                <span className="text-[11px] text-zinc-500 hidden sm:inline">
+                  Analyze scenes, faces, audio peaks &amp; build edit timeline
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {AI_EDIT_STYLES.map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    disabled={isRunningAutoEdit}
+                    onClick={() => handleRunAutoEdit(st.id)}
+                    className="px-2.5 py-1 rounded-md border border-zinc-200 bg-white hover:bg-zinc-950 hover:text-white hover:border-zinc-950 text-[11px] font-medium text-zinc-800 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {isRunningAutoEdit && selectedAutoEditStyle === st.id
+                      ? `Editing ${st.shortLabel}...`
+                      : st.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )
+        )}
       </main>
 
       {/* RIGHT INSPECTOR: AI Tools, Framing, Captions, Text, Score & Export */}
@@ -2731,6 +2877,101 @@ export function StudioWorkspace({
 
           {inspectorTab === 'ai' && (
             <div className="space-y-5">
+              {/* AI Auto Edit Studio */}
+              {onAutoEditClip && (
+                <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-zinc-950" aria-hidden="true" />
+                      <h3 className="text-xs font-semibold text-zinc-950">AI Auto Edit Studio</h3>
+                    </div>
+                    {activeClip.aiEditDecisions && activeClip.aiEditDecisions.length > 0 && (
+                      <span className="text-[10px] font-mono text-zinc-600 tabular-nums">
+                        {activeClip.aiEditDecisions.filter((d) => d.enabled !== false).length} decisions
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {AI_EDIT_STYLES.map((styleMeta) => {
+                      const active = selectedAutoEditStyle === styleMeta.id;
+                      return (
+                        <button
+                          key={styleMeta.id}
+                          type="button"
+                          onClick={() => setSelectedAutoEditStyle(styleMeta.id)}
+                          className={`w-full text-left rounded-lg border p-2.5 transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-zinc-950 border-zinc-950 text-white'
+                              : 'bg-white border-zinc-200 text-zinc-900 hover:border-zinc-400'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-semibold">{styleMeta.label}</span>
+                            {activeClip.aiEditStyle === styleMeta.id && (
+                              <span
+                                className={`text-[10px] font-mono ${
+                                  active ? 'text-zinc-300' : 'text-zinc-500'
+                                }`}
+                              >
+                                Applied
+                              </span>
+                            )}
+                          </div>
+                          <p
+                            className={`text-[11px] mt-1 leading-snug ${
+                              active ? 'text-zinc-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {styleMeta.summary}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isRunningAutoEdit}
+                    onClick={() => handleRunAutoEdit()}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 min-h-[40px] sm:min-h-0 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {isRunningAutoEdit
+                        ? 'Analyzing Video, Audio & Building Edit...'
+                        : 'Run AI Auto-Edit'}
+                    </span>
+                  </button>
+
+                  {autoEditStatusNote && (
+                    <p className="text-[11px] text-zinc-800 bg-white border border-zinc-200 rounded-lg px-2.5 py-2 leading-snug">
+                      {autoEditStatusNote}
+                    </p>
+                  )}
+
+                  {activeClip.aiVideoUnderstanding && (
+                    <div className="rounded-lg border border-zinc-200 bg-white p-2.5 space-y-1.5 text-[11px]">
+                      <p className="font-medium text-zinc-900 leading-snug">
+                        {activeClip.aiVideoUnderstanding.summary}
+                      </p>
+                      <div className="grid grid-cols-2 gap-1 font-mono text-[10px] text-zinc-600 tabular-nums pt-0.5">
+                        <span>
+                          Facecam: {activeClip.aiVideoUnderstanding.hasFacecam ? 'Yes' : 'No'}
+                        </span>
+                        <span>Scenes: {activeClip.aiVideoUnderstanding.scenes?.length || 0}</span>
+                        <span>
+                          Audio Peaks: {activeClip.aiVideoUnderstanding.audioPeaks?.length || 0}
+                        </span>
+                        <span>
+                          Reactions: {activeClip.aiVideoUnderstanding.reactions?.length || 0}
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {videoMode === 'streamer' && (
                 <div className="flex items-center justify-between rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2">
                   <div>
@@ -3414,7 +3655,9 @@ export function StudioWorkspace({
                           type="button"
                           onClick={() => selectCaptionAnimation(anim.id)}
                           className={`py-2 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
-                            anim.id === 'neon-outline' ? 'col-span-2 sm:col-span-3' : ''
+                            anim.id === 'neon-outline' || anim.id === 'cinematic-neon'
+                              ? 'col-span-2 sm:col-span-3'
+                              : ''
                           } ${
                             currentAnim === anim.id
                               ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
@@ -4198,7 +4441,9 @@ export function StudioWorkspace({
                             type="button"
                             onClick={() => selectCaptionAnimation(anim.id)}
                             className={`py-1.5 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
-                              anim.id === 'neon-outline' ? 'col-span-2 sm:col-span-3' : ''
+                              anim.id === 'neon-outline' || anim.id === 'cinematic-neon'
+                                ? 'col-span-2 sm:col-span-3'
+                                : ''
                             } ${
                               currentAnim === anim.id
                                 ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
@@ -4518,14 +4763,17 @@ export function StudioWorkspace({
                           }}
                           className="w-full bg-white border border-zinc-200 rounded px-2 py-1 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950"
                         />
-                        {activeClip.captionAnimation === 'neon-outline' && (() => {
+                        {(activeClip.captionAnimation === 'neon-outline' ||
+                          activeClip.captionAnimation === 'cinematic-neon') &&
+                          (() => {
                           const split = splitBeatIntoTwoLines(beat);
+                          const isCinematicLineEdit = activeClip.captionAnimation === 'cinematic-neon';
                           return (
                             <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                               <input
                                 type="text"
                                 value={beat.line1 ?? split.line1}
-                                placeholder="Line 1 (Solid)"
+                                placeholder={isCinematicLineEdit ? 'Line 1 (White)' : 'Line 1 (Solid)'}
                                 aria-label={`Caption beat ${idx + 1} line 1`}
                                 onChange={(e) => {
                                   const nextL1 = e.target.value;
@@ -4543,7 +4791,7 @@ export function StudioWorkspace({
                               <input
                                 type="text"
                                 value={beat.line2 ?? split.line2}
-                                placeholder="Line 2 (Outline)"
+                                placeholder={isCinematicLineEdit ? 'Line 2 (Neon Green)' : 'Line 2 (Outline)'}
                                 aria-label={`Caption beat ${idx + 1} line 2`}
                                 onChange={(e) => {
                                   const nextL2 = e.target.value;

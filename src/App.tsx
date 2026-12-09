@@ -11,6 +11,7 @@ import { TranscriptView } from './components/TranscriptView';
 import { ExportsView } from './components/ExportsView';
 import { AuthModal } from './components/AuthModal';
 import {
+  AiEditStyle,
   AiModelOption,
   AiProviderStatus,
   AiRewriteOption,
@@ -1403,6 +1404,42 @@ export default function App() {
     }
   };
 
+  const handleAutoEditClip = async (
+    clip: ClipCandidate,
+    style: AiEditStyle
+  ): Promise<{ summary: string; decisionsCount: number } | null> => {
+    if (!activeProject) return null;
+    setErrorMessage(null);
+    try {
+      const res = await apiFetch(
+        `/api/videos/${activeProject.id}/clips/${clip.id}/auto-edit`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ style, clip }),
+        }
+      );
+      const data = await safeParseJson<{
+        patch?: Partial<ClipCandidate>;
+        summary?: string;
+        decisionsCount?: number;
+        error?: string;
+      }>(res);
+      if (!res.ok) throw new Error(data.error || 'AI Auto-Edit failed.');
+      if (data.patch && Object.keys(data.patch).length > 0) {
+        handleUpdateClip(clip.id, data.patch);
+      }
+      setSeekRequest({ time: clip.startTime, seq: Date.now() });
+      return {
+        summary: data.summary || 'Generated AI Auto-Edit timeline.',
+        decisionsCount: Number(data.decisionsCount || data.patch?.aiEditDecisions?.length || 0),
+      };
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'AI Auto-Edit failed.');
+      return null;
+    }
+  };
+
   const handleExportClip = async (
     clip: ClipCandidate,
     quality: ExportQuality,
@@ -1459,6 +1496,7 @@ export default function App() {
           sfxEnabled: Boolean(clip.sfxEnabled),
           sfxVolume: typeof clip.sfxVolume === 'number' ? clip.sfxVolume : 1,
           sfxCues: clip.sfxCues || [],
+          aiEditDecisions: clip.aiEditDecisions || [],
           quality,
           captions: clip.captions,
         }),
@@ -1629,6 +1667,7 @@ export default function App() {
             onAiTrimClip={handleAiTrimClip}
             onAiRewriteClip={handleAiRewriteClip}
             onAiEditClip={handleAiEditClip}
+            onAutoEditClip={handleAutoEditClip}
             onExportClip={handleExportClip}
             onReanalyzeProject={handleReanalyze}
             onSwitchVideoMode={handleSwitchVideoMode}

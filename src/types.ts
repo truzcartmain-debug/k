@@ -31,6 +31,7 @@ export type CaptionAnimation =
   | 'slide-up'
   | 'typewriter'
   | 'neon-outline'
+  | 'cinematic-neon'
   | 'none';
 export type CaptionMode = 'phrase' | 'single-word';
 export type CaptionPosition = 'bottom' | 'middle' | 'top';
@@ -163,6 +164,8 @@ export interface NeonOutlineConfig {
   outlinedSecondLine?: boolean; // default true
   progressiveReveal?: boolean; // default true
   neonGlow?: boolean; // default true
+  cinematicBackdrop?: boolean; // subtle dark smoky orange/red atmosphere + floating embers
+  backdropIntensity?: number; // 0.2 to 1.0 (default 0.78)
 }
 
 export interface ScoreBreakdown {
@@ -187,6 +190,69 @@ export interface WatermarkConfig {
   position: WatermarkPosition;
   opacity: number; // 0.1 to 1.0
   scale: number; // 0.5 to 2.0
+}
+
+export type AiEditStyle = 'streamer-reaction' | 'viral-podcast' | 'gaming-highlights';
+
+export type AutoEditEventType =
+  | 'scene'
+  | 'zoom'
+  | 'punch-in'
+  | 'crop'
+  | 'split-screen'
+  | 'transition'
+  | 'reaction'
+  | 'caption-emphasis'
+  | 'overlay'
+  | 'unchanged';
+
+export type AutoEditTransitionType =
+  | 'flash-cut'
+  | 'whip-zoom'
+  | 'fade-black'
+  | 'glitch'
+  | 'cut';
+
+export interface AiEditDecision {
+  id: string;
+  type: AutoEditEventType;
+  startTime: number; // absolute timeline seconds
+  endTime: number; // absolute timeline seconds
+  label: string;
+  reason: string;
+  signal?: 'audio-peak' | 'scene-cut' | 'expression' | 'gameplay' | 'speech' | 'calm';
+  enabled: boolean;
+  zoomScale?: number; // 1.0 to 2.5
+  targetX?: number; // 0.0 to 1.0
+  targetY?: number; // 0.0 to 1.0
+  targetPane?: 'stage' | 'top' | 'bottom';
+  cropMode?: CropMode;
+  splitRatio?: number;
+  transitionType?: AutoEditTransitionType;
+  captionScaleBoost?: number; // 1.0 to 1.35
+  captionHighlightColor?: string;
+  emphasisWord?: string;
+  overlayText?: string;
+  sfxId?: SfxId;
+  flashColor?: 'auto' | 'green' | 'red';
+  impactShake?: boolean;
+}
+
+export interface AiVideoUnderstanding {
+  summary: string;
+  hasFacecam: boolean;
+  facecamRegion?: SplitRegionConfig;
+  gameplayRegion?: SplitRegionConfig;
+  speakerRegions?: Array<{ label: string; x: number; y: number }>;
+  scenes: Array<{
+    start: number;
+    end: number;
+    description: string;
+    intensity: 'low' | 'medium' | 'high';
+  }>;
+  audioPeaks: Array<{ time: number; db: number; label: string }>;
+  reactions: Array<{ time: number; emotion: string; intensity: number }>;
+  gameplayEvents: Array<{ time: number; event: string }>;
 }
 
 export interface ClipCandidate {
@@ -240,6 +306,9 @@ export interface ClipCandidate {
   sfxVolume?: number; // Master SFX multiplier (0.0 to 1.5, default 1.0)
   sfxCues?: SfxCue[];
   captions: CaptionBeat[];
+  aiEditStyle?: AiEditStyle;
+  aiEditDecisions?: AiEditDecision[];
+  aiVideoUnderstanding?: AiVideoUnderstanding;
   thumbnailUrl?: string;
   isCustom?: boolean;
 }
@@ -269,6 +338,7 @@ export interface AiProviderStatus {
 
 export interface AnalysisSettings {
   videoMode?: VideoMode;
+  autoEditStyle?: AiEditStyle;
   targetDuration: TargetDuration;
   minDuration: number; // seconds, 0 = auto/no minimum
   maxDuration?: number; // seconds, 0 = auto/no maximum
@@ -284,6 +354,7 @@ export interface AnalysisSettings {
 export interface VideoProject {
   id: string;
   videoMode?: VideoMode;
+  autoEditStyle?: AiEditStyle;
   originalName: string;
   sizeBytes: number;
   duration: number;

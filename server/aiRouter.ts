@@ -44,6 +44,7 @@ export interface ModelSpec {
   supportsAudioTranscription: boolean;
   supportsTts: boolean;
   supportsThinkingLevel?: boolean;
+  requiresV1Beta?: boolean;
   /** Optional relative speed/quality metadata for diagnostics */
   tier: "flagship" | "fast" | "specialized";
 }
@@ -79,6 +80,21 @@ export const MODEL_REGISTRY: Record<string, ModelSpec> = {
     supportsThinkingLevel: true,
     tier: "fast",
   },
+  "gemini-3.1-flash-lite": {
+    id: "gemini-3.1-flash-lite",
+    label: "Gemini 3.1 Flash Lite",
+    provider: "gemini",
+    description: "Low-latency Gemini 3.1 Flash Lite with multimodal vision, audio & JSON support",
+    tasks: ["video_analysis", "caption_generation", "editing_decisions", "text_generation", "audio_transcription"],
+    supportsText: true,
+    supportsJson: true,
+    supportsVision: true,
+    supportsAudioInput: true,
+    supportsAudioTranscription: true,
+    supportsTts: false,
+    supportsThinkingLevel: true,
+    tier: "fast",
+  },
   "gemini-3.5-transcribe": {
     id: "gemini-3.5-transcribe",
     label: "Gemini 3.5 Transcribe",
@@ -91,6 +107,7 @@ export const MODEL_REGISTRY: Record<string, ModelSpec> = {
     supportsAudioInput: false,
     supportsAudioTranscription: true,
     supportsTts: false,
+    requiresV1Beta: true,
     tier: "specialized",
   },
   "gemini-3.8-flash-lite-tts": {
@@ -223,8 +240,8 @@ export const MODEL_REGISTRY: Record<string, ModelSpec> = {
     id: "llama-3.3-70b-versatile",
     label: "Groq Llama 3.3 70B",
     provider: "groq",
-    description: "Fast high-reasoning LLM for editing decisions & viral hooks",
-    tasks: ["editing_decisions", "text_generation"],
+    description: "Fast high-reasoning Groq production LLM for analysis, captions & editing decisions",
+    tasks: ["video_analysis", "caption_generation", "editing_decisions", "text_generation"],
     supportsText: true,
     supportsJson: true,
     supportsVision: false,
@@ -233,20 +250,19 @@ export const MODEL_REGISTRY: Record<string, ModelSpec> = {
     supportsTts: false,
     tier: "flagship",
   },
-  "meta-llama/llama-4-scout-17b-16e-instruct": {
-    id: "meta-llama/llama-4-scout-17b-16e-instruct",
-    label: "Groq Llama 4 Scout Vision",
+  "openai/gpt-oss-120b": {
+    id: "openai/gpt-oss-120b",
+    label: "Groq GPT-OSS 120B",
     provider: "groq",
-    description: "Fast Groq multimodal vision fallback for frame analysis",
+    description: "Groq flagship 120B reasoning model for structured editing & script analysis",
     tasks: ["video_analysis", "caption_generation", "editing_decisions", "text_generation"],
     supportsText: true,
     supportsJson: true,
-    supportsVision: true,
-    maxImages: 5,
+    supportsVision: false,
     supportsAudioInput: false,
     supportsAudioTranscription: false,
     supportsTts: false,
-    tier: "fast",
+    tier: "flagship",
   },
   "llama-3.1-8b-instant": {
     id: "llama-3.1-8b-instant",
@@ -273,38 +289,47 @@ export const TASK_MODEL_PRIORITIES: Record<AiTaskType, string[]> = {
   audio_transcription: [
     "gemini-3.5-transcribe",
     "whisper-large-v3-turbo",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
     "gpt-4o-mini-transcribe",
     "whisper-large-v3",
     "whisper-1",
-    "gemini-4-hydrogen",
-    "gemini-3.8-flash",
   ],
   video_analysis: [
     "gemini-4-hydrogen",
-    "gpt-4o",
     "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gpt-4o",
     "gpt-4o-mini",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openai/gpt-oss-120b",
+    "llama-3.3-70b-versatile",
   ],
   caption_generation: [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
     "gpt-4o-mini",
     "gpt-4o",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "llama-3.3-70b-versatile",
+    "openai/gpt-oss-120b",
   ],
   editing_decisions: [
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
     "gpt-4o",
     "llama-3.3-70b-versatile",
-    "gemini-3.8-flash",
+    "openai/gpt-oss-120b",
     "gpt-4o-mini",
   ],
   text_generation: [
     "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
     "gpt-4o-mini",
     "llama-3.3-70b-versatile",
-    "gemini-3.8-flash",
+    "openai/gpt-oss-120b",
     "gpt-4o",
     "llama-3.1-8b-instant",
   ],
@@ -326,6 +351,7 @@ interface ModelHealthState {
 }
 
 const modelHealth = new Map<string, ModelHealthState>();
+const providerHardDisableUntil = new Map<AiProvider, number>();
 
 function getHealth(modelId: string): ModelHealthState {
   let state = modelHealth.get(modelId);
@@ -437,6 +463,10 @@ function recordModelSuccess(modelId: string, now = Date.now()): void {
   s.lastError = undefined;
   s.lastStatus = 200;
   s.lastSuccessAt = now;
+  const spec = MODEL_REGISTRY[modelId];
+  if (spec) {
+    providerHardDisableUntil.delete(spec.provider);
+  }
 }
 
 function recordModelFailure(modelId: string, err: unknown, now = Date.now()): void {
@@ -447,18 +477,23 @@ function recordModelFailure(modelId: string, err: unknown, now = Date.now()): vo
   s.lastStatus = info.status;
   s.lastFailureAt = now;
 
+  const spec = MODEL_REGISTRY[modelId];
+
   if (info.kind === "auth") {
-    s.cooldownUntil = now + 5 * 60_000;
-    s.hardDisabledUntil = now + 5 * 60_000;
-  } else if (info.kind === "not_found") {
     s.cooldownUntil = now + 30 * 60_000;
     s.hardDisabledUntil = now + 30 * 60_000;
+    if (spec) providerHardDisableUntil.set(spec.provider, now + 30 * 60_000);
+  } else if (info.kind === "not_found") {
+    s.cooldownUntil = now + 60 * 60_000;
+    s.hardDisabledUntil = now + 60 * 60_000;
   } else if (info.kind === "billing") {
-    s.cooldownUntil = now + 10 * 60_000;
+    s.cooldownUntil = now + 30 * 60_000;
+    s.hardDisabledUntil = now + 30 * 60_000;
+    if (spec) providerHardDisableUntil.set(spec.provider, now + 30 * 60_000);
   } else if (info.kind === "rate_limit") {
-    s.cooldownUntil = now + (info.retryAfterMs ?? 60_000);
+    s.cooldownUntil = now + (info.retryAfterMs ?? 30_000);
   } else if (info.kind === "transient") {
-    const backoff = Math.min(90_000, 25_000 * s.consecutiveFailures);
+    const backoff = Math.min(60_000, 5_000 * Math.pow(2, Math.min(4, s.consecutiveFailures - 1)));
     s.cooldownUntil = now + backoff;
   } else {
     // bad_request: avoid looping on same model immediately for this payload type
@@ -531,10 +566,17 @@ export function selectCandidateModels(opts: {
     if (!isModelCompatibleWithTask(spec, task, requirements)) continue;
     allCompatible.push(spec);
 
+    const providerDisabledUntil = providerHardDisableUntil.get(spec.provider) || 0;
     const h = getHealth(id);
+    const effectiveHardDisable = Math.max(h.hardDisabledUntil, providerDisabledUntil);
+
+    if (now < effectiveHardDisable) {
+      continue;
+    }
+
     if (now >= h.cooldownUntil) {
       primaryEligible.push(spec);
-    } else if (now >= h.hardDisabledUntil) {
+    } else {
       cooledFallback.push(spec);
     }
   }
@@ -904,15 +946,137 @@ export interface TaskRunResult {
 
 export async function runTaskWithFallback(opts: RunTaskOptions): Promise<TaskRunResult> {
   const parts = normalizePartsInput(opts.contents);
-  const { imageParts, audioInlineParts, audioFileParts } = inspectPartsModalities(parts);
+  const { imageParts, audioInlineParts, audioFileParts, textParts } = inspectPartsModalities(parts);
+
+  const preferredSpec =
+    opts.preferredModel && opts.preferredModel !== "auto"
+      ? MODEL_REGISTRY[opts.preferredModel]
+      : undefined;
+  const userChoseTextOnlyModel = Boolean(preferredSpec && !preferredSpec.supportsVision);
 
   const inferredReqs: TaskCompatibilityRequirements = {
-    requiresVision: opts.requirements?.requiresVision ?? imageParts.length > 0,
-    requiresAudioInput: opts.requirements?.requiresAudioInput ?? (audioInlineParts.length > 0 && opts.task !== "audio_transcription"),
-    requiresAudioTranscription: opts.requirements?.requiresAudioTranscription ?? opts.task === "audio_transcription",
-    requiresJson: opts.requirements?.requiresJson ?? (opts.config?.responseMimeType === "application/json" || Boolean(opts.config?.responseSchema)),
+    requiresVision:
+      opts.requirements?.requiresVision ??
+      (imageParts.length > 0 && !userChoseTextOnlyModel),
+    requiresAudioInput:
+      opts.requirements?.requiresAudioInput ??
+      (audioInlineParts.length > 0 && opts.task !== "audio_transcription"),
+    requiresAudioTranscription:
+      opts.requirements?.requiresAudioTranscription ?? opts.task === "audio_transcription",
+    requiresJson:
+      opts.requirements?.requiresJson ??
+      (opts.config?.responseMimeType === "application/json" || Boolean(opts.config?.responseSchema)),
     requiresTts: opts.requirements?.requiresTts ?? opts.task === "tts",
     hasFileDataUri: opts.requirements?.hasFileDataUri ?? audioFileParts.length > 0,
+  };
+
+  const attempts: TaskRunResult["attempts"] = [];
+  let lastErr: unknown = null;
+
+  const executeQueue = async (
+    queue: ModelSpec[],
+    activeParts: UnifiedPart[],
+    activeContents: unknown
+  ): Promise<TaskRunResult | null> => {
+    const executeSingleSpec = async (spec: ModelSpec): Promise<string> => {
+      let text = "";
+      if (opts.customExecutor) {
+        const customRes = await opts.customExecutor(spec, activeContents, opts.config);
+        text = (customRes.text ?? "").trim();
+      } else if (spec.provider === "gemini") {
+        const cfg = { ...(opts.config || {}) };
+        if (!spec.supportsThinkingLevel || opts.task === "audio_transcription") {
+          delete cfg.thinkingConfig;
+        }
+        const invokeGemini = async (apiVersion?: "v1beta") => {
+          const client = getGeminiClient(apiVersion);
+          const resp = await client.models.generateContent({
+            model: spec.id,
+            contents: activeContents as never,
+            config: Object.keys(cfg).length > 0 ? (cfg as never) : undefined,
+          });
+          return (resp.text ?? "").trim();
+        };
+        try {
+          text = await invokeGemini(spec.requiresV1Beta ? "v1beta" : undefined);
+        } catch (gemErr) {
+          const info = classifyError(gemErr);
+          if (info.kind === "not_found" && !spec.requiresV1Beta) {
+            text = await invokeGemini("v1beta");
+          } else {
+            throw gemErr;
+          }
+        }
+      } else if (opts.task === "audio_transcription" && audioInlineParts.length > 0) {
+        const res = await callMultipartWhisper(spec, audioInlineParts[0], opts.asrHint, opts.asrLanguage);
+        text = res.text;
+      } else {
+        const res = await callOpenAiCompatibleChat(spec, activeParts, opts.config);
+        text = res.text;
+      }
+      if (inferredReqs.requiresJson && text) {
+        const expectArr =
+          normalizeSchemaType((opts.config?.responseSchema as Record<string, unknown> | undefined)?.type) === "array";
+        text = extractCleanJsonText(text, expectArr);
+      }
+      return text;
+    };
+
+    let currentPassQueue = queue;
+    const maxPasses = opts.customExecutor ? 1 : 3;
+
+    for (let pass = 0; pass < maxPasses && currentPassQueue.length > 0; pass++) {
+      if (pass > 0) {
+        const delayMs = 1200 * Math.pow(2, pass - 1) + Math.floor(Math.random() * 400);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+      const nextRetryable: ModelSpec[] = [];
+      for (let i = 0; i < currentPassQueue.length; i++) {
+        const spec = currentPassQueue[i];
+        const providerDisabled = providerHardDisableUntil.get(spec.provider) || 0;
+        if (Date.now() < providerDisabled) {
+          continue;
+        }
+        try {
+          const text = await executeSingleSpec(spec);
+          recordModelSuccess(spec.id);
+          attempts.push({ model: spec.id, provider: spec.provider, ok: true });
+          if (attempts.length > 1) {
+            console.log(
+              `[AI Router] task=${opts.task} succeeded on fallback/retry model=${spec.id} (${spec.provider}) after ${attempts.length - 1} failure(s).`
+            );
+          }
+          return { text, modelUsed: spec.id, providerUsed: spec.provider, attempts };
+        } catch (err) {
+          lastErr = err;
+          const info = classifyError(err);
+          recordModelFailure(spec.id, err);
+          attempts.push({
+            model: spec.id,
+            provider: spec.provider,
+            ok: false,
+            error: info.message.slice(0, 160),
+          });
+          if (info.kind === "transient" || info.kind === "rate_limit") {
+            nextRetryable.push(spec);
+          }
+          const hasMoreInPass = i + 1 < currentPassQueue.length;
+          const willRetry = !hasMoreInPass && pass + 1 < maxPasses && nextRetryable.length > 0;
+          console.warn(
+            `[AI Router] task=${opts.task} model=${spec.id} (${spec.provider}) failed [${info.kind}]: ${info.message.slice(0, 140)}${
+              hasMoreInPass
+                ? ` -> trying next compatible model (${currentPassQueue[i + 1].id})`
+                : willRetry
+                ? ` -> retrying ${nextRetryable.length} transient model(s) after backoff`
+                : " -> checking remaining fallbacks"
+            }`
+          );
+        }
+      }
+      currentPassQueue = nextRetryable;
+    }
+
+    return null;
   };
 
   const { primaryEligible, cooledFallback, allCompatible } = selectCandidateModels({
@@ -922,79 +1086,55 @@ export async function runTaskWithFallback(opts: RunTaskOptions): Promise<TaskRun
   });
 
   const queue = primaryEligible.length > 0 ? [...primaryEligible, ...cooledFallback] : cooledFallback;
-  if (queue.length === 0) {
-    if (allCompatible.length === 0) {
-      throw new Error(
-        `No compatible AI model is configured for task "${opts.task}" with current provider keys.`
+  if (queue.length > 0) {
+    const primaryParts = userChoseTextOnlyModel && textParts.length > 0 ? textParts : parts;
+    const primaryContents =
+      userChoseTextOnlyModel && textParts.length > 0 ? textParts : opts.contents;
+    const res = await executeQueue(queue, primaryParts, primaryContents);
+    if (res) return res;
+  }
+
+  // Graceful degradation: if vision-capable models were unavailable or all failed,
+  // retry with text-only compatible models (e.g. Groq Llama 3.3 70B / GPT-OSS 120B) when prompt text exists
+  const canFallbackToTextOnly =
+    inferredReqs.requiresVision &&
+    opts.requirements?.requiresVision !== true &&
+    textParts.length > 0 &&
+    !inferredReqs.requiresAudioTranscription &&
+    !inferredReqs.requiresTts;
+
+  if (canFallbackToTextOnly) {
+    const triedIds = new Set(queue.map((m) => m.id));
+    const textSelection = selectCandidateModels({
+      task: opts.task,
+      preferredModel: opts.preferredModel,
+      requirements: {
+        ...inferredReqs,
+        requiresVision: false,
+        hasFileDataUri: false,
+      },
+    });
+    const textQueue = [...textSelection.primaryEligible, ...textSelection.cooledFallback].filter(
+      (m) => !triedIds.has(m.id)
+    );
+    if (textQueue.length > 0) {
+      console.warn(
+        `[AI Router] task=${opts.task} falling back to text-context models (${textQueue.map((m) => m.id).join(", ")}) after vision models unavailable/failed.`
       );
+      const res = await executeQueue(textQueue, textParts, textParts);
+      if (res) return res;
     }
+  }
+
+  if (queue.length === 0 && allCompatible.length === 0 && !lastErr) {
     throw new Error(
-      `All compatible models for "${opts.task}" are temporarily disabled due to credential/model errors.`
+      `No compatible AI model is configured for task "${opts.task}" with current provider keys.`
     );
   }
 
-  const attempts: TaskRunResult["attempts"] = [];
-  let lastErr: unknown = null;
-
-  for (let i = 0; i < queue.length; i++) {
-    const spec = queue[i];
-    try {
-      let text = "";
-      if (opts.customExecutor) {
-        const customRes = await opts.customExecutor(spec, opts.contents, opts.config);
-        text = (customRes.text ?? "").trim();
-      } else if (spec.provider === "gemini") {
-        const client = getGeminiClient();
-        const cfg = { ...(opts.config || {}) };
-        if (!spec.supportsThinkingLevel || opts.task === "audio_transcription") {
-          delete cfg.thinkingConfig;
-        }
-        const resp = await client.models.generateContent({
-          model: spec.id,
-          contents: opts.contents as never,
-          config: Object.keys(cfg).length > 0 ? (cfg as never) : undefined,
-        });
-        text = (resp.text ?? "").trim();
-      } else if (opts.task === "audio_transcription" && audioInlineParts.length > 0) {
-        const res = await callMultipartWhisper(spec, audioInlineParts[0], opts.asrHint, opts.asrLanguage);
-        text = res.text;
-      } else {
-        const res = await callOpenAiCompatibleChat(spec, parts, opts.config);
-        text = res.text;
-      }
-
-      if (inferredReqs.requiresJson && text) {
-        const expectArr = normalizeSchemaType((opts.config?.responseSchema as Record<string, unknown> | undefined)?.type) === "array";
-        text = extractCleanJsonText(text, expectArr);
-      }
-
-      recordModelSuccess(spec.id);
-      attempts.push({ model: spec.id, provider: spec.provider, ok: true });
-      if (i > 0) {
-        console.log(
-          `[AI Router] task=${opts.task} succeeded on fallback model=${spec.id} (${spec.provider}) after ${i} failure(s).`
-        );
-      }
-      return { text, modelUsed: spec.id, providerUsed: spec.provider, attempts };
-    } catch (err) {
-      lastErr = err;
-      const info = classifyError(err);
-      recordModelFailure(spec.id, err);
-      attempts.push({
-        model: spec.id,
-        provider: spec.provider,
-        ok: false,
-        error: info.message.slice(0, 160),
-      });
-      console.warn(
-        `[AI Router] task=${opts.task} model=${spec.id} (${spec.provider}) failed [${info.kind}]: ${info.message.slice(0, 140)}${
-          i + 1 < queue.length ? ` -> trying next compatible model (${queue[i + 1].id})` : " -> no more compatible models"
-        }`
-      );
-    }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || `All compatible models failed for ${opts.task}.`));
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(String(lastErr || `All compatible models failed for ${opts.task}.`));
 }
 
 export async function runTtsWithFallback(script: string): Promise<{
@@ -1125,4 +1265,5 @@ export function _setModelCooldownForTests(modelId: string, cooldownUntil: number
 
 export function _resetRouterHealthForTests(): void {
   modelHealth.clear();
+  providerHardDisableUntil.clear();
 }

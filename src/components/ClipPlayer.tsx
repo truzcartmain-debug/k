@@ -17,11 +17,13 @@ import { fetchBinaryInChunks } from '../lib/download';
 import { SFX_BY_ID } from '../data/sfxLibrary';
 import {
   computeNeonOutlineMetrics,
+  evaluateCinematicNeonFrame,
   evaluateNeonOutlineFrame,
   hexToRgb,
   resolveNeonOutlineConfig,
   splitBeatIntoTwoLines,
 } from '../lib/neonOutline';
+import { AI_EDIT_EVENT_LABELS, evaluateAutoEditFrame } from '../lib/autoEditTimeline';
 
 interface ClipPlayerProps {
   project: VideoProject;
@@ -592,17 +594,25 @@ export function ClipPlayer({
     onTimeUpdate(clamped);
   };
 
+  const autoEditFrame = useMemo(() => evaluateAutoEditFrame(clip, liveTime), [clip, liveTime]);
+
   const captionOffset = clip.captionOffset || 0;
   const captionTime = liveTime - captionOffset;
 
   const activeCaption: CaptionBeat | undefined = useMemo(() => {
-    if (clip.captionStyle === 'none') return undefined;
+    if (
+      clip.captionStyle === 'none' &&
+      clip.captionAnimation !== 'neon-outline' &&
+      clip.captionAnimation !== 'cinematic-neon'
+    ) {
+      return undefined;
+    }
     return clip.captions.find((b, idx) => {
       const next = clip.captions[idx + 1];
       const touchesNext = Boolean(next && Math.abs(next.start - b.end) < 0.02);
       return captionTime >= b.start && (touchesNext ? captionTime < b.end : captionTime <= b.end);
     });
-  }, [clip.captions, clip.captionStyle, captionTime]);
+  }, [clip.captions, clip.captionStyle, clip.captionAnimation, captionTime]);
 
   // Pointer dragging on timeline
   useEffect(() => {
@@ -641,11 +651,12 @@ export function ClipPlayer({
       ? 'w-[260px] sm:w-[360px] aspect-square'
       : 'w-full max-w-[600px] aspect-video';
 
-  const splitRatio = Math.max(0.25, Math.min(0.75, clip.splitRatio ?? 0.42));
+  const effectiveCropMode = autoEditFrame.activeCropMode;
+  const splitRatio = Math.max(0.25, Math.min(0.75, autoEditFrame.activeSplitRatio));
   const stageAR = clip.aspectRatio === '9:16' ? 9 / 16 : clip.aspectRatio === '1:1' ? 1 : 16 / 9;
 
   const captionPosStyle: React.CSSProperties | undefined =
-    clip.cropMode === 'split' && clip.captionPosition === 'middle'
+    effectiveCropMode === 'split' && clip.captionPosition === 'middle'
       ? { top: `${Math.round(splitRatio * 100)}%`, transform: 'translateY(-50%)' }
       : undefined;
 
@@ -653,7 +664,7 @@ export function ClipPlayer({
     clip.captionPosition === 'top'
       ? 'top-[12%]'
       : clip.captionPosition === 'middle'
-      ? clip.cropMode === 'split'
+      ? effectiveCropMode === 'split'
         ? ''
         : 'top-1/2 -translate-y-1/2'
       : 'bottom-[12%]';
@@ -832,6 +843,143 @@ export function ClipPlayer({
             neonCfg.outlineColor,
             l2Filter,
             `${beat.id}_l2`
+          )}
+        </div>
+      );
+    }
+
+    if (anim === 'cinematic-neon') {
+      const neonCfg = resolveNeonOutlineConfig(clip.neonOutlineConfig, 'cinematic-neon');
+      const { line1, line2 } = splitBeatIntoTwoLines(beat);
+      if (!line1 && !line2) return null;
+
+      const metrics = computeNeonOutlineMetrics({
+        width: stageSize.width,
+        height: stageSize.height,
+        cfg: neonCfg,
+        captionSize: clip.captionSize,
+        line1,
+        line2,
+        preset: 'cinematic-neon',
+      });
+
+      const frame = evaluateCinematicNeonFrame({
+        relTime: Math.max(0, captionTime - beat.start),
+        beatStart: beat.start,
+        beatEnd: beat.end,
+        words: beat.words,
+        l1Lines: metrics.l1Lines,
+        l2Lines: metrics.l2Lines,
+        cfg: neonCfg,
+      });
+
+      if (!frame.visible) return null;
+
+      const fontWeightCss =
+        neonCfg.fontWeight === 'medium' ? 500 : neonCfg.fontWeight === 'extrabold' ? 800 : 700;
+      const fontStack = `'${neonCfg.fontFamily}', 'Liberation Sans', 'Noto Sans', Arial, sans-serif`;
+
+      const rgb1 = hexToRgb(neonCfg.textColor);
+      const rgb2 = hexToRgb(neonCfg.outlineColor);
+
+      const renderCinematicLineGroup = (
+        subLines: string[],
+        wordStates: typeof frame.l1Words,
+        fontPx: number,
+        letterSpacingPx: number,
+        isSolid: boolean,
+        colorHex: string,
+        rgb: { r: number; g: number; b: number },
+        keyPrefix: string
+      ) => {
+        if (subLines.length === 0) return null;
+        let wordCursor = 0;
+        const rNear = Math.max(1.8, metrics.glowRadiusPx * 0.44);
+        const rMid = Math.max(3.5, metrics.glowRadiusPx * 0.95);
+        const rFar = Math.max(6.0, metrics.glowRadiusPx * 1.55);
+
+        return (
+          <div
+            style={{
+              fontFamily: fontStack,
+              fontWeight: fontWeightCss,
+              fontSize: `${fontPx.toFixed(2)}px`,
+              lineHeight: 1.08,
+              letterSpacing: `${letterSpacingPx.toFixed(2)}px`,
+              paddingLeft: `${(letterSpacingPx / 2).toFixed(2)}px`,
+            }}
+            className="text-center uppercase select-none"
+          >
+            {subLines.map((subLine, sIdx) => {
+              const tokens = subLine.trim().split(/\s+/).filter(Boolean);
+              return (
+                <div key={`${keyPrefix}_sub_${sIdx}`} className="whitespace-nowrap">
+                  {tokens.map((tok, tIdx) => {
+                    const st = wordStates[wordCursor++];
+                    const op = st ? st.alpha : 1;
+                    const gf = st ? st.glowFactor : 0;
+                    const aNear = Math.min(0.95, 0.78 * Math.min(1.6, gf));
+                    const aMid = Math.min(0.75, 0.46 * Math.min(1.6, gf));
+                    const aFar = Math.min(0.55, 0.28 * Math.min(1.6, gf));
+                    const textShadow =
+                      neonCfg.neonGlow && gf > 0.01 && metrics.glowRadiusPx > 0.1
+                        ? `0 0 ${rNear.toFixed(1)}px rgba(${rgb.r},${rgb.g},${rgb.b},${aNear.toFixed(3)}), 0 0 ${rMid.toFixed(1)}px rgba(${rgb.r},${rgb.g},${rgb.b},${aMid.toFixed(3)}), 0 0 ${rFar.toFixed(1)}px rgba(${rgb.r},${rgb.g},${rgb.b},${aFar.toFixed(3)}), 0 2px 10px rgba(0,0,0,0.65)`
+                        : '0 2px 8px rgba(0,0,0,0.65)';
+                    return (
+                      <React.Fragment key={`${keyPrefix}_w_${sIdx}_${tIdx}`}>
+                        <span
+                          style={{
+                            opacity: op.toFixed(3),
+                            color: isSolid ? colorHex : 'transparent',
+                            WebkitTextFillColor: isSolid ? colorHex : 'transparent',
+                            WebkitTextStroke: isSolid
+                              ? '0px transparent'
+                              : `${metrics.previewStrokePx.toFixed(2)}px ${colorHex}`,
+                            textShadow,
+                            willChange: 'opacity',
+                          }}
+                          className="inline-block"
+                        >
+                          {tok}
+                        </span>
+                        {tIdx < tokens.length - 1 ? ' ' : ''}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        );
+      };
+
+      return (
+        <div
+          style={{
+            maxWidth: `${Math.round(metrics.safeMaxW)}px`,
+            gap: `${metrics.lineSpacingPx.toFixed(1)}px`,
+          }}
+          className="flex flex-col items-center justify-center pointer-events-none"
+        >
+          {renderCinematicLineGroup(
+            metrics.l1Lines,
+            frame.l1Words,
+            metrics.l1FontPx,
+            metrics.l1LetterSpacingPx,
+            neonCfg.solidFirstLine,
+            neonCfg.textColor,
+            rgb1,
+            `${beat.id}_cn1`
+          )}
+          {renderCinematicLineGroup(
+            metrics.l2Lines,
+            frame.l2Words,
+            metrics.l2FontPx,
+            metrics.l2LetterSpacingPx,
+            !neonCfg.outlinedSecondLine,
+            neonCfg.outlineColor,
+            rgb2,
+            `${beat.id}_cn2`
           )}
         </div>
       );
@@ -1073,12 +1221,18 @@ export function ClipPlayer({
             )
           : currentWord;
 
+      const overrideHex = autoEditFrame.captionHighlightColor;
+      const highlightInlineStyle =
+        overrideHex && (isEmph || activeWordIdx >= 0) ? { color: overrideHex } : undefined;
+
       return (
         <div
           key={`${beat.id}_w${activeWordIdx}_${anim}`}
           className={`inline-block max-w-[88%] text-center leading-tight ${captionSizeClass} ${containerStyle} ${wordEntrance}`}
         >
-          <span className={wordInnerClass}>{wordContent}</span>
+          <span className={wordInnerClass} style={highlightInlineStyle}>
+            {wordContent}
+          </span>
         </div>
       );
     }
@@ -1248,9 +1402,15 @@ export function ClipPlayer({
             } ${visible && i === activeWordIdx ? 'inline-block animate-klip-word-pop' : ''}`;
           }
 
+          const overrideHex = autoEditFrame.captionHighlightColor;
+          const wordInlineStyle =
+            overrideHex && (isEmph || isSpeakingNow) ? { color: overrideHex } : undefined;
+
           return (
             <React.Fragment key={i}>
-              <span className={wordClass || undefined}>{renderedWord}</span>
+              <span className={wordClass || undefined} style={wordInlineStyle}>
+                {renderedWord}
+              </span>
               {i < words.length - 1 ? ' ' : ''}
             </React.Fragment>
           );
@@ -1339,20 +1499,42 @@ export function ClipPlayer({
     sharpVal > 0
       ? `contrast(${(1 + (sharpVal / 100) * 0.12).toFixed(2)}) saturate(${(1 + (sharpVal / 100) * 0.08).toFixed(2)})`
       : '';
-  const hasFlashNow = Boolean(activeCueFlash) || Boolean(clip.impactFlash && activePulseIdx >= 0);
+  const hasFlashNow =
+    !autoEditFrame.unchangedHold &&
+    (Boolean(activeCueFlash) || Boolean(clip.impactFlash && activePulseIdx >= 0));
   const impactFlashCss = hasFlashNow ? 'blur(1.2px) brightness(1.18) saturate(1.24)' : '';
+  const transitionBlurCss =
+    autoEditFrame.transitionBlurPx > 0.05
+      ? `blur(${autoEditFrame.transitionBlurPx.toFixed(1)}px)`
+      : '';
   const combinedNormalFilter =
-    [presetFilterCss, ccAdjustCss, sharpFilterCss, impactFlashCss].filter(Boolean).join(' ') ||
-    'none';
+    [presetFilterCss, ccAdjustCss, sharpFilterCss, impactFlashCss, transitionBlurCss]
+      .filter(Boolean)
+      .join(' ') || 'none';
 
   const stageVideoFilter = isEndingFxActive
     ? 'saturate(0.18) contrast(1.22) brightness(0.82)'
     : combinedNormalFilter;
 
   const pulseScale =
-    clip.beatPulse && activePulseIdx >= 0
+    !autoEditFrame.unchangedHold && clip.beatPulse && activePulseIdx >= 0
       ? 1 + 0.08 * Math.max(0, 1 - Math.abs(relCurrent - (pulseTimes[activePulseIdx] + 0.1)) / 0.14)
       : 1;
+
+  const combinedStageScale = autoEditFrame.unchangedHold
+    ? 1
+    : Number((pulseScale * autoEditFrame.stageZoom).toFixed(4));
+  const stageTransformParts: string[] = [];
+  if (Math.abs(autoEditFrame.transitionGlitchX) > 0.2) {
+    stageTransformParts.push(`translateX(${autoEditFrame.transitionGlitchX.toFixed(1)}px)`);
+  }
+  if (combinedStageScale > 1.002) {
+    stageTransformParts.push(`scale(${combinedStageScale})`);
+  }
+  const stageTransformOrigin = `${Math.round(autoEditFrame.stageFocusX * 100)}% ${Math.round(autoEditFrame.stageFocusY * 100)}%`;
+  const stageShakeActive =
+    !autoEditFrame.unchangedHold &&
+    (Boolean(clip.impactShake && activePulseIdx >= 0) || autoEditFrame.shakeActive);
 
   const handlePrimaryLoadedMetadata = () => {
     const vid = videoRef.current;
@@ -1411,18 +1593,24 @@ export function ClipPlayer({
           <div
             style={{
               filter: stageVideoFilter,
-              transform: pulseScale > 1.002 ? `scale(${pulseScale.toFixed(3)})` : undefined,
+              transform: stageTransformParts.length > 0 ? stageTransformParts.join(' ') : undefined,
+              transformOrigin: stageTransformOrigin,
             }}
             className={`absolute inset-0 transition-[filter] duration-150 ${
-              clip.impactShake && activePulseIdx >= 0 ? 'animate-klip-impact-shake' : ''
+              stageShakeActive ? 'animate-klip-impact-shake' : ''
             }`}
           >
-            {clip.cropMode === 'split' ? (
+            {clip.cropMode === 'split' || effectiveCropMode === 'split' ? (
               <div className="relative w-full h-full flex flex-col">
                 {/* Top Pane (Facecam / Primary Speaker) */}
                 <div
-                  className="relative w-full overflow-hidden bg-black"
-                  style={{ height: `${Math.round(splitRatio * 100)}%` }}
+                  className="relative w-full overflow-hidden bg-black transition-[height] duration-150"
+                  style={{
+                    height:
+                      effectiveCropMode !== 'split'
+                        ? '100%'
+                        : `${Math.round(splitRatio * 100)}%`,
+                  }}
                 >
                   <video
                     ref={videoRef}
@@ -1463,19 +1651,33 @@ export function ClipPlayer({
                       }
                     }}
                     onEnded={() => setIsPlaying(false)}
-                    style={computeSplitVideoStyle(
-                      project.width,
-                      project.height,
-                      stageAR / splitRatio,
-                      clip.splitTopCrop || { x: 0.5, y: 0.25, zoom: 1 }
-                    )}
+                    style={
+                      effectiveCropMode === 'split'
+                        ? computeSplitVideoStyle(
+                            project.width,
+                            project.height,
+                            stageAR / splitRatio,
+                            autoEditFrame.topCrop
+                          )
+                        : {
+                            width: '100%',
+                            height: '100%',
+                            objectFit: effectiveCropMode === 'fit' ? 'contain' : 'cover',
+                            objectPosition: `${Math.round(autoEditFrame.stageFocusX * 100)}% ${Math.round(autoEditFrame.stageFocusY * 100)}%`,
+                          }
+                    }
                   />
                 </div>
 
                 {/* Bottom Pane (Gameplay / Main Action or 2nd Video) */}
                 <div
-                  className="relative w-full overflow-hidden bg-black"
-                  style={{ height: `${100 - Math.round(splitRatio * 100)}%` }}
+                  className="relative w-full overflow-hidden bg-black transition-[height] duration-150"
+                  style={{
+                    height:
+                      effectiveCropMode !== 'split'
+                        ? '0%'
+                        : `${100 - Math.round(splitRatio * 100)}%`,
+                  }}
                 >
                   <video
                     ref={bottomVideoRef}
@@ -1493,13 +1695,13 @@ export function ClipPlayer({
                       secondaryProject ? secondaryProject.width : project.width,
                       secondaryProject ? secondaryProject.height : project.height,
                       stageAR / Math.max(0.2, 1 - splitRatio),
-                      clip.splitBottomCrop || { x: 0.5, y: 0.72, zoom: 1 }
+                      autoEditFrame.bottomCrop
                     )}
                   />
                 </div>
 
                 {/* Divider Line */}
-                {clip.splitDivider !== false && (
+                {effectiveCropMode === 'split' && clip.splitDivider !== false && (
                   <div
                     aria-hidden="true"
                     style={{ top: `${Math.round(splitRatio * 100)}%` }}
@@ -1509,7 +1711,7 @@ export function ClipPlayer({
               </div>
             ) : (
               <>
-                {clip.cropMode === 'fit' && (
+                {effectiveCropMode === 'fit' && (
                   <video
                     ref={bgVideoRef}
                     src={videoSrc}
@@ -1567,12 +1769,14 @@ export function ClipPlayer({
                   }}
                   onEnded={() => setIsPlaying(false)}
                   style={
-                    clip.cropMode === 'fill'
-                      ? { objectPosition: `${Math.round(clip.focusX * 100)}% 50%` }
+                    effectiveCropMode === 'fill'
+                      ? {
+                          objectPosition: `${Math.round(autoEditFrame.stageFocusX * 100)}% ${Math.round(autoEditFrame.stageFocusY * 100)}%`,
+                        }
                       : undefined
                   }
                   className={`relative z-10 w-full h-full ${
-                    clip.cropMode === 'fill' ? 'object-cover' : 'object-contain'
+                    effectiveCropMode === 'fill' ? 'object-cover' : 'object-contain'
                   }`}
                 />
               </>
@@ -1614,7 +1818,7 @@ export function ClipPlayer({
           )}
 
           {/* Cue-Synced Green / Red Flash Overlay (Ding = Green, Boom/Crack/Core = Red) */}
-          {activeCueFlash && !isEndingFxActive && (
+          {!autoEditFrame.unchangedHold && activeCueFlash && !isEndingFxActive && (
             <div
               key={`cue_flash_${activeCueFlash.id}_${activeCueFlash.flashColor}`}
               aria-hidden="true"
@@ -1628,8 +1832,43 @@ export function ClipPlayer({
             />
           )}
 
+          {/* AI Auto-Edit Transition Flash Overlay */}
+          {!autoEditFrame.unchangedHold &&
+            !activeCueFlash &&
+            autoEditFrame.transitionFlashColor &&
+            autoEditFrame.transitionFlashAlpha > 0.02 &&
+            !isEndingFxActive && (
+              <div
+                aria-hidden="true"
+                style={{
+                  opacity: autoEditFrame.transitionFlashAlpha,
+                  background:
+                    autoEditFrame.transitionFlashColor === 'green'
+                      ? 'radial-gradient(circle at 50% 45%, rgba(74,222,128,0.68) 0%, rgba(34,197,94,0.35) 60%, transparent 100%)'
+                      : autoEditFrame.transitionFlashColor === 'red'
+                      ? 'radial-gradient(circle at 50% 45%, rgba(248,113,113,0.72) 0%, rgba(239,68,68,0.38) 60%, transparent 100%)'
+                      : 'radial-gradient(circle at 50% 45%, rgba(255,224,115,0.66) 0%, rgba(249,115,22,0.32) 60%, transparent 100%)',
+                }}
+                className="absolute inset-0 z-15 pointer-events-none mix-blend-screen"
+              />
+            )}
+
+          {/* AI Auto-Edit Black Transition Fade Overlay */}
+          {autoEditFrame.transitionFadeOpacity > 0.02 && (
+            <div
+              aria-hidden="true"
+              style={{ opacity: autoEditFrame.transitionFadeOpacity }}
+              className="absolute inset-0 z-16 bg-black pointer-events-none"
+            />
+          )}
+
           {/* Rage / Impact Flash Overlay (Auto Gold+Crimson, Green, or Red Pulse on Beats) */}
-          {!activeCueFlash && clip.impactFlash && activePulseIdx >= 0 && !isEndingFxActive && (
+          {!autoEditFrame.unchangedHold &&
+            !activeCueFlash &&
+            !autoEditFrame.transitionFlashColor &&
+            clip.impactFlash &&
+            activePulseIdx >= 0 &&
+            !isEndingFxActive && (
             <div
               key={`flash_${activePulseIdx}_${clip.impactFlashMode || 'auto'}`}
               aria-hidden="true"
@@ -1663,6 +1902,70 @@ export function ClipPlayer({
               className="absolute inset-0 z-15 pointer-events-none"
             />
           )}
+
+          {/* Cinematic Neon Dual-Line Smoky Orange/Red Atmosphere + Floating Ember Particles */}
+          {clip.captionAnimation === 'cinematic-neon' &&
+            (clip.captionStyle !== 'none' || clip.captions.length > 0) &&
+            (() => {
+              const cnCfg = resolveNeonOutlineConfig(clip.neonOutlineConfig, 'cinematic-neon');
+              if (!cnCfg.cinematicBackdrop) return null;
+              const bInt = Math.max(0.2, Math.min(1.0, cnCfg.backdropIntensity));
+              const embers = [
+                { left: '12%', bottom: '14%', size: 3, delay: '0s', dur: '4.1s', color: '#fb923c' },
+                { left: '22%', bottom: '28%', size: 2.5, delay: '1.1s', dur: '3.6s', color: '#f97316' },
+                { left: '34%', bottom: '18%', size: 3.5, delay: '0.5s', dur: '4.8s', color: '#ef4444' },
+                { left: '46%', bottom: '24%', size: 2, delay: '1.9s', dur: '3.9s', color: '#fdba74' },
+                { left: '58%', bottom: '12%', size: 3, delay: '0.8s', dur: '4.4s', color: '#f97316' },
+                { left: '68%', bottom: '32%', size: 2.5, delay: '2.2s', dur: '3.7s', color: '#fb923c' },
+                { left: '79%', bottom: '20%', size: 3.5, delay: '0.3s', dur: '4.6s', color: '#dc2626' },
+                { left: '88%', bottom: '16%', size: 2, delay: '1.5s', dur: '4.0s', color: '#fed7aa' },
+                { left: '18%', bottom: '58%', size: 2.5, delay: '2.5s', dur: '4.3s', color: '#f97316' },
+                { left: '42%', bottom: '62%', size: 3, delay: '1.3s', dur: '4.7s', color: '#ef4444' },
+                { left: '72%', bottom: '54%', size: 2.5, delay: '0.7s', dur: '3.8s', color: '#fb923c' },
+                { left: '84%', bottom: '64%', size: 3, delay: '2.0s', dur: '4.5s', color: '#fdba74' },
+              ];
+              return (
+                <div
+                  aria-hidden="true"
+                  className="absolute inset-0 z-17 pointer-events-none overflow-hidden"
+                >
+                  {/* Dark cinematic vignette + warm orange/crimson smoky backdrop */}
+                  <div
+                    style={{
+                      opacity: bInt,
+                      background:
+                        'radial-gradient(ellipse at 50% 50%, rgba(16,6,4,0.38) 0%, rgba(12,4,3,0.68) 58%, rgba(4,2,2,0.88) 100%)',
+                    }}
+                    className="absolute inset-0"
+                  />
+                  <div
+                    style={{
+                      opacity: bInt * 0.85,
+                      background:
+                        'radial-gradient(circle at 24% 68%, rgba(234,88,12,0.28) 0%, rgba(185,28,28,0.16) 38%, transparent 72%), radial-gradient(circle at 76% 34%, rgba(220,38,38,0.24) 0%, rgba(249,115,22,0.14) 36%, transparent 70%)',
+                    }}
+                    className="absolute -inset-4 animate-klip-smoke-drift"
+                  />
+                  {/* Floating ember particles */}
+                  {embers.map((em, idx) => (
+                    <span
+                      key={idx}
+                      style={{
+                        left: em.left,
+                        bottom: em.bottom,
+                        width: `${em.size}px`,
+                        height: `${em.size}px`,
+                        backgroundColor: em.color,
+                        boxShadow: `0 0 ${em.size * 3}px ${em.color}`,
+                        animationDelay: em.delay,
+                        animationDuration: em.dur,
+                      }}
+                      className="absolute rounded-full animate-klip-ember-float opacity-0"
+                    />
+                  ))}
+                </div>
+              );
+            })()}
 
           {/* Pinned Tag (e.g. GTA 6 / Topic Label) */}
           {clip.pinnedTag && clip.pinnedTag.trim() && (
@@ -1954,8 +2257,15 @@ export function ClipPlayer({
           {/* Kinetic Caption Overlay */}
           {activeCaption && (
             <div
-              style={captionPosStyle}
-              className={`absolute inset-x-0 z-20 px-3 flex justify-center pointer-events-none ${captionPosClass}`}
+              style={{
+                ...(captionPosStyle || {}),
+                ...(autoEditFrame.captionScaleBoost > 1.01
+                  ? {
+                      transform: `${captionPosStyle?.transform ? `${captionPosStyle.transform} ` : ''}scale(${autoEditFrame.captionScaleBoost.toFixed(2)})`,
+                    }
+                  : {}),
+              }}
+              className={`absolute inset-x-0 z-20 px-3 flex justify-center pointer-events-none transition-transform duration-100 ${captionPosClass}`}
             >
               {renderStyledCaption(activeCaption)}
             </div>
@@ -2149,6 +2459,34 @@ export function ClipPlayer({
           >
             <span className="w-0.5 h-5 sm:h-4 bg-zinc-950 rounded-full" />
           </div>
+
+          {/* AI Editing Decision Spans on Scrubber */}
+          {Array.isArray(clip.aiEditDecisions) &&
+            clip.aiEditDecisions
+              .filter((d) => d.enabled !== false)
+              .map((d) => {
+                const durDenom = Math.max(0.1, project.duration);
+                const leftPct = (d.startTime / durDenom) * 100;
+                const widthPct = Math.max(0.45, ((d.endTime - d.startTime) / durDenom) * 100);
+                const barColor =
+                  d.type === 'unchanged'
+                    ? 'bg-zinc-400/75'
+                    : d.type === 'punch-in' || d.type === 'zoom' || d.type === 'reaction'
+                    ? 'bg-sky-400'
+                    : d.type === 'transition'
+                    ? 'bg-rose-400'
+                    : d.type === 'caption-emphasis' || d.type === 'overlay'
+                    ? 'bg-emerald-400'
+                    : 'bg-violet-400';
+                return (
+                  <div
+                    key={d.id}
+                    title={`${AI_EDIT_EVENT_LABELS[d.type]}: ${d.label}`}
+                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                    className={`absolute top-0 h-1.5 ${barColor} z-20 pointer-events-none`}
+                  />
+                );
+              })}
 
           {/* SFX Cue Pins */}
           {clip.sfxEnabled &&

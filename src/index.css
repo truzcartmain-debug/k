@@ -498,6 +498,42 @@
   animation: klip-ae-glow-drift 380ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
+@keyframes klip-smoke-drift {
+  0%, 100% {
+    transform: translate3d(-2%, 1%, 0) scale(1);
+    opacity: 0.78;
+  }
+  50% {
+    transform: translate3d(2%, -2%, 0) scale(1.06);
+    opacity: 0.96;
+  }
+}
+
+@keyframes klip-ember-float {
+  0% {
+    transform: translate3d(0, 12px, 0) scale(0.75);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.85;
+  }
+  80% {
+    opacity: 0.68;
+  }
+  100% {
+    transform: translate3d(8px, -44px, 0) scale(1.08);
+    opacity: 0;
+  }
+}
+
+.animate-klip-smoke-drift {
+  animation: klip-smoke-drift 6.5s ease-in-out infinite;
+}
+
+.animate-klip-ember-float {
+  animation: klip-ember-float 4.2s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

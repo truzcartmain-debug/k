@@ -26,6 +26,7 @@ import {
 import { formatBytes, formatDurationLabel } from '../utils/format';
 import { apiUrl } from '../lib/api';
 import { describePresetSettings } from '../lib/presets';
+import { AI_EDIT_STYLES } from '../lib/autoEditTimeline';
 
 interface UploadWorkspaceProps {
   projects: VideoProject[];
@@ -226,6 +227,58 @@ export function UploadWorkspace({
                   </button>
                 );
               })}
+            </div>
+
+            {/* Optional AI Auto-Edit Style Preset */}
+            <div className="pt-1 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-zinc-900">
+                  2. AI Auto-Edit Style
+                </span>
+                <span className="text-[11px] text-zinc-500">
+                  {settings.autoEditStyle ? 'Builds full edit timeline' : 'Optional'}
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                {AI_EDIT_STYLES.map((styleOpt) => {
+                  const active = settings.autoEditStyle === styleOpt.id;
+                  return (
+                    <button
+                      key={styleOpt.id}
+                      type="button"
+                      onClick={() =>
+                        onSettingsChange({
+                          ...settings,
+                          autoEditStyle: active ? undefined : styleOpt.id,
+                          videoMode: active
+                            ? settings.videoMode
+                            : styleOpt.recommendedVideoMode,
+                        })
+                      }
+                      className={`text-left rounded-xl border p-2.5 transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-zinc-950 border-zinc-950 text-white'
+                          : 'bg-white border-zinc-200 text-zinc-900 hover:border-zinc-400'
+                      }`}
+                    >
+                      <p
+                        className={`text-xs font-semibold leading-tight ${
+                          active ? 'text-white' : 'text-zinc-950'
+                        }`}
+                      >
+                        {styleOpt.label}
+                      </p>
+                      <p
+                        className={`text-[10px] mt-1 leading-snug ${
+                          active ? 'text-zinc-300' : 'text-zinc-500'
+                        }`}
+                      >
+                        {styleOpt.highlights.slice(0, 3).join(' · ')}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
 

@@ -23,12 +23,21 @@ import {
 } from "./server/aiRouter.ts";
 import {
   computeNeonOutlineMetrics,
+  getCinematicNeonWordTimeline,
   getNeonOutlineTimeline,
   hexToAssBgr,
   resolveNeonOutlineConfig,
   splitBeatIntoTwoLines,
 } from "./src/lib/neonOutline.ts";
-import type { NeonOutlineConfig } from "./src/types.ts";
+import { AI_EDIT_STYLES } from "./src/lib/autoEditTimeline.ts";
+import type {
+  AiEditDecision,
+  AiEditStyle,
+  AiVideoUnderstanding,
+  AutoEditEventType,
+  AutoEditTransitionType,
+  NeonOutlineConfig,
+} from "./src/types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -132,6 +141,7 @@ function ensureFfmpegFonts(): void {
 }
 
 async function runFfmpeg(args: string[]) {
+  await ensureFfmpegReady();
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (RESOLVED_FONTCONFIG_FILE) {
     env.FONTCONFIG_FILE = RESOLVED_FONTCONFIG_FILE;
@@ -140,6 +150,14 @@ async function runFfmpeg(args: string[]) {
     env.FONTCONFIG_PATH = RESOLVED_FONTCONFIG_PATH;
   }
   return execFileAsync(FFMPEG_BIN, args, { env });
+}
+
+let ffmpegInitPromise: Promise<void> | null = null;
+function ensureFfmpegReady(): Promise<void> {
+  if (!ffmpegInitPromise) {
+    ffmpegInitPromise = ensureFfmpegBinary();
+  }
+  return ffmpegInitPromise;
 }
 
 async function canRunBinary(bin: string, args: string[] = ["-version"]): Promise<boolean> {
@@ -339,6 +357,7 @@ interface ClipCandidate {
     | "ae-cinematic-fade"
     | "ae-drip-glow"
     | "neon-outline"
+    | "cinematic-neon"
     | "none";
   captionMode?: "phrase" | "single-word";
   captionOffset?: number;
@@ -394,6 +413,9 @@ interface ClipCandidate {
   sfxVolume?: number;
   sfxCues?: SfxCue[];
   captions: CaptionBeat[];
+  aiEditStyle?: AiEditStyle;
+  aiEditDecisions?: AiEditDecision[];
+  aiVideoUnderstanding?: AiVideoUnderstanding;
   thumbnailUrl?: string;
   isCustom?: boolean;
 }
@@ -462,6 +484,7 @@ interface ProjectInternal {
   id: string;
   userId?: string;
   videoMode?: "standard" | "streamer";
+  autoEditStyle?: AiEditStyle;
   originalName: string;
   filePath: string;
   mimeType: string;
@@ -478,6 +501,7 @@ interface ProjectInternal {
   analyzedAt?: string;
   analysisSettings?: {
     videoMode?: "standard" | "streamer";
+    autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration?: number;
     maxDuration?: number;
@@ -945,8 +969,15 @@ function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettin
     typeof s.minDuration === "number" ? Math.max(0, Math.min(120, s.minDuration)) : 0;
   const rawMaxDuration =
     typeof s.maxDuration === "number" ? Math.max(0, Math.min(180, s.maxDuration)) : 0;
+  const autoEditStyle: AiEditStyle | undefined =
+    s.autoEditStyle === "streamer-reaction" ||
+    s.autoEditStyle === "viral-podcast" ||
+    s.autoEditStyle === "gaming-highlights"
+      ? s.autoEditStyle
+      : undefined;
   return {
     videoMode: s.videoMode === "streamer" ? "streamer" : "standard",
+    autoEditStyle,
     targetDuration,
     minDuration,
     maxDuration: rawMaxDuration > 0 && rawMaxDuration < minDuration ? minDuration : rawMaxDuration,
@@ -989,7 +1020,6 @@ function sanitizeAiModel(raw: unknown): string {
   if (typeof raw !== "string") return "auto";
   const val = raw.trim().slice(0, 120);
   if (!val || val === "auto") return "auto";
-  if (val === "gemini-3.1-flash-lite") return "gemini-3.8-flash";
   if (MODEL_REGISTRY[val]) return val;
   return "auto";
 }
@@ -1079,7 +1109,9 @@ function formatGeminiError(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err || fallback);
   let msg = raw;
   try {
-    const parsed = JSON.parse(raw) as { error?: { code?: number; message?: string; status?: string } };
+    const jsonStart = raw.indexOf("{");
+    const candidate = jsonStart >= 0 ? raw.slice(jsonStart) : raw;
+    const parsed = JSON.parse(candidate) as { error?: { code?: number | string; message?: string; status?: string } };
     if (parsed?.error?.message) {
       msg = parsed.error.message;
     }
@@ -1090,6 +1122,13 @@ function formatGeminiError(err: unknown, fallback: string): string {
   const keys = getProviderKeys();
   if (!keys.hasGeminiKey && !keys.hasOpenAiKey && !keys.hasGroqKey) {
     return "No AI provider API key is configured. Set GEMINI_API_KEY, OPENAI_API_KEY, or GROQ_API_KEY in server secrets.";
+  }
+  if (
+    raw.includes("404") ||
+    lower.includes("model_not_found") ||
+    lower.includes("does not exist")
+  ) {
+    return "The selected AI model is unavailable on this API key. Switch the AI model selector to Auto and try again.";
   }
   if (
     raw.includes("429") ||
@@ -1694,6 +1733,7 @@ function buildAssContent(opts: {
     | "ae-cinematic-fade"
     | "ae-drip-glow"
     | "neon-outline"
+    | "cinematic-neon"
     | "none";
   mode: "phrase" | "single-word";
   offset: number;
@@ -1752,6 +1792,7 @@ function buildAssContent(opts: {
   endingEmoji?: string;
   pinnedTag?: string;
   watermark?: WatermarkConfig;
+  aiEditDecisions?: AiEditDecision[];
 }) {
   const normalizeServerAeStyle = (s?: string): string => {
     switch (s) {
@@ -1826,6 +1867,7 @@ function buildAssContent(opts: {
     endingEmoji = "",
     pinnedTag = "",
     watermark,
+    aiEditDecisions = [],
   } = opts;
   const style = normalizeServerAeStyle(rawStyle);
   const animation = normalizeServerAeAnim(rawAnimation);
@@ -2388,7 +2430,50 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return { color: "&H00FFFFFF", italic: false };
   };
 
-  if (style !== "none" || animation === "neon-outline") {
+  if (style !== "none" || animation === "neon-outline" || animation === "cinematic-neon") {
+    if (animation === "cinematic-neon") {
+      const backdropCfg = resolveNeonOutlineConfig(neonOutlineConfig, "cinematic-neon");
+      if (backdropCfg.cinematicBackdrop) {
+        const bInt = clamp(backdropCfg.backdropIntensity, 0.2, 1.0);
+        const clipEndStr = formatAssTime(totalClipDur);
+        void clipEndStr;
+        // Floating ember particles drifting upward smoothly (lightweight blur2 specks; smoky dark orange/red atmosphere runs in FFmpeg filtergraph)
+        const emberSpecs = [
+          { xPct: 0.14, yPct: 0.84, sz: 4, col: "&H3C92FB&", period: 4.1, phase: 0.0 },
+          { xPct: 0.26, yPct: 0.72, sz: 3, col: "&H1673F9&", period: 3.7, phase: 1.1 },
+          { xPct: 0.37, yPct: 0.82, sz: 5, col: "&H4444EF&", period: 4.7, phase: 0.5 },
+          { xPct: 0.49, yPct: 0.76, sz: 3, col: "&H74BAFD&", period: 3.9, phase: 1.9 },
+          { xPct: 0.61, yPct: 0.88, sz: 4, col: "&H1673F9&", period: 4.4, phase: 0.8 },
+          { xPct: 0.73, yPct: 0.68, sz: 3, col: "&H3C92FB&", period: 3.6, phase: 2.1 },
+          { xPct: 0.85, yPct: 0.80, sz: 5, col: "&H2626DC&", period: 4.5, phase: 0.3 },
+          { xPct: 0.21, yPct: 0.44, sz: 3, col: "&H1673F9&", period: 4.2, phase: 1.4 },
+          { xPct: 0.69, yPct: 0.46, sz: 4, col: "&H3C92FB&", period: 4.0, phase: 0.7 },
+          { xPct: 0.82, yPct: 0.38, sz: 4, col: "&H74BAFD&", period: 4.6, phase: 2.0 },
+        ];
+        const emberAlphaHex = Math.max(0, Math.min(255, Math.round((1 - bInt * 0.82) * 255)))
+          .toString(16)
+          .padStart(2, "0")
+          .toUpperCase();
+        const driftPx = Math.round(outH * 0.12);
+        const driftX = Math.round(outW * 0.02);
+        for (const em of emberSpecs) {
+          for (let t0 = -em.phase; t0 < totalClipDur; t0 += em.period) {
+            const s = Math.max(0, t0);
+            const e = Math.min(totalClipDur, t0 + em.period);
+            if (e - s < 0.4) continue;
+            const x1 = Math.round(outW * em.xPct);
+            const y1 = Math.round(outH * em.yPct);
+            const x2 = x1 + driftX;
+            const y2 = Math.max(10, y1 - driftPx);
+            const sz = Math.max(2, Math.round(em.sz * Math.min(outW, outH) / 720));
+            lines.push(
+              `Dialogue: 0,${formatAssTime(s)},${formatAssTime(e)},NeonBase,,0,0,0,,{\\an5\\move(${x1},${y1},${x2},${y2})\\fad(320,420)\\p1\\bord0\\shad0\\blur3\\1c${em.col}\\1a&H${emberAlphaHex}&}m 0 0 l ${sz} 0 ${sz} ${sz} 0 ${sz}`
+            );
+          }
+        }
+      }
+    }
+
     let lastSingleWordEnd = 0;
     const reactionPalette = ["&H005EE522", "&H004444EF", "&H0015CCFA", "&H00F8BD38"];
     let beatPaletteIdx = 0;
@@ -2575,11 +2660,210 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         continue;
       }
 
+      if (animation === "cinematic-neon") {
+        const neonCfg = resolveNeonOutlineConfig(neonOutlineConfig, "cinematic-neon");
+        const { line1, line2 } = splitBeatIntoTwoLines(beat);
+        if (!line1 && !line2) continue;
+
+        const metrics = computeNeonOutlineMetrics({
+          width: outW,
+          height: outH,
+          cfg: neonCfg,
+          captionSize: size,
+          line1,
+          line2,
+          preset: "cinematic-neon",
+        });
+
+        const tl = getCinematicNeonWordTimeline({
+          beatStart: adjStart,
+          beatEnd: adjEnd,
+          words: beat.words,
+          l1Lines: metrics.l1Lines,
+          l2Lines: metrics.l2Lines,
+          cfg: neonCfg,
+        });
+
+        const clipOffsetIntoBeat = Math.max(0, clipStart - adjStart);
+        const dialogueStart = Math.max(0, relStart);
+        const dialogueEnd = Math.min(
+          Math.max(0.05, clipEnd - clipStart),
+          relStart + Math.max(0.05, tl.exitEnd - clipOffsetIntoBeat)
+        );
+        if (dialogueEnd - dialogueStart < 0.04) continue;
+
+        const groupCenterY =
+          position === "top"
+            ? Math.round(outH * 0.12 + metrics.totalHeight / 2)
+            : position === "bottom"
+            ? Math.round(outH - outH * 0.12 - metrics.totalHeight / 2)
+            : customSplitY ?? Math.round(outH / 2);
+
+        const topY = groupCenterY - metrics.totalHeight / 2;
+        const y1 = Math.round(topY + metrics.l1BlockHeight / 2);
+        const y2 = Math.round(
+          topY +
+            metrics.l1BlockHeight +
+            (metrics.l1BlockHeight > 0 && metrics.l2BlockHeight > 0 ? metrics.lineSpacingPx : 0) +
+            metrics.l2BlockHeight / 2
+        );
+
+        const toAssColorTag = (hex: string) => `${hexToAssBgr(hex, 0).replace(/^&H00/, "&H")}&`;
+        const alphaByteHex = (op01: number) =>
+          Math.max(0, Math.min(255, Math.round((1 - op01) * 255)))
+            .toString(16)
+            .padStart(2, "0")
+            .toUpperCase();
+
+        const boldTag = neonCfg.fontWeight === "medium" ? 0 : 1;
+        const c1Ass = toAssColorTag(neonCfg.textColor);
+        const c2Ass = toAssColorTag(neonCfg.outlineColor);
+
+        const emitCinematicAssLine = (params: {
+          subLines: string[];
+          wordWindows: typeof tl.l1Windows;
+          yPos: number;
+          fontPx: number;
+          letterPx: number;
+          isSolid: boolean;
+          colorAss: string;
+        }) => {
+          const { subLines, wordWindows, yPos, fontPx, letterPx, isSolid, colorAss } = params;
+          if (subLines.length === 0) return;
+
+          const buildWordTimedText = (isGlowLayer: boolean): string => {
+            let wordIdx = 0;
+            const glowPeakOp = clamp(0.46 * neonCfg.glowIntensity, 0.08, 0.85);
+            const glowHoldOp = clamp(0.36 * neonCfg.glowIntensity, 0.06, 0.72);
+            const glowBorderPeakOp = clamp(
+              (isSolid ? 0.56 : 0.62) * neonCfg.glowIntensity,
+              0.08,
+              0.92
+            );
+            const glowBorderHoldOp = clamp(
+              (isSolid ? 0.42 : 0.5) * neonCfg.glowIntensity,
+              0.06,
+              0.85
+            );
+            const g1Peak = alphaByteHex(glowPeakOp);
+            const g1Hold = alphaByteHex(glowHoldOp);
+            const g3Peak = alphaByteHex(glowBorderPeakOp);
+            const g3Hold = alphaByteHex(glowBorderHoldOp);
+
+            return subLines
+              .map((sub) => {
+                const tokens = sub.trim().split(/\s+/).filter(Boolean);
+                return tokens
+                  .map((tok) => {
+                    const win = wordWindows[wordIdx++];
+                    const sSec = win ? win.startSec : 0.02;
+                    const eSec = win ? win.endSec : 0.24;
+                    const wStartMs = Math.max(0, Math.round((sSec - clipOffsetIntoBeat) * 1000));
+                    const wEndMs = Math.max(
+                      wStartMs + 35,
+                      Math.round((eSec - clipOffsetIntoBeat) * 1000)
+                    );
+                    const wPeakMs = Math.round(wStartMs + (wEndMs - wStartMs) * 0.62);
+                    const exitStartMs = Math.max(
+                      wEndMs + 10,
+                      Math.round((tl.exitStart - clipOffsetIntoBeat) * 1000)
+                    );
+                    const exitEndMs = Math.max(
+                      exitStartMs + 40,
+                      Math.round((tl.exitEnd - clipOffsetIntoBeat) * 1000)
+                    );
+                    const escapedW = escapeAssText(tok);
+
+                    if (isGlowLayer) {
+                      if (isSolid) {
+                        return `{\\1a&HFF&\\3a&HFF&\\t(${wStartMs},${wPeakMs},\\1a&H${g1Peak}&\\3a&H${g3Peak}&)\\t(${wPeakMs},${wEndMs},\\1a&H${g1Hold}&\\3a&H${g3Hold}&)\\t(${exitStartMs},${exitEndMs},\\1a&HFF&\\3a&HFF&)}${escapedW}`;
+                      }
+                      return `{\\1a&HFF&\\3a&HFF&\\t(${wStartMs},${wPeakMs},\\3a&H${g3Peak}&)\\t(${wPeakMs},${wEndMs},\\3a&H${g3Hold}&)\\t(${exitStartMs},${exitEndMs},\\3a&HFF&)}${escapedW}`;
+                    }
+
+                    if (isSolid) {
+                      return `{\\1a&HFF&\\t(${wStartMs},${wEndMs},\\1a&H00&)\\t(${exitStartMs},${exitEndMs},\\1a&HFF&)}${escapedW}`;
+                    }
+                    return `{\\1a&HFF&\\3a&HFF&\\t(${wStartMs},${wEndMs},\\3a&H00&)\\t(${exitStartMs},${exitEndMs},\\3a&HFF&)}${escapedW}`;
+                  })
+                  .join(" ");
+              })
+              .join("\\N");
+          };
+
+          const baseTags = `\\an5\\q2\\pos(${centerX},${yPos})\\fn${neonCfg.fontFamily}\\b${boldTag}\\fs${fontPx.toFixed(1)}\\fsp${letterPx.toFixed(2)}\\1c${colorAss}\\3c${colorAss}\\shad0`;
+          const hasGlow =
+            neonCfg.neonGlow && neonCfg.glowIntensity > 0.01 && metrics.glowRadiusPx > 0.1;
+
+          if (hasGlow) {
+            const glowBord = isSolid
+              ? Math.max(2.2, metrics.glowRadiusPx * 0.48)
+              : Math.max(metrics.strokePx + 1.6, metrics.strokePx + metrics.glowRadiusPx * 0.34);
+            const glowBlur = Math.max(2.5, Math.min(26.0, metrics.glowRadiusPx * 0.92));
+            lines.push(
+              `Dialogue: 1,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${baseTags}\\bord${glowBord.toFixed(2)}\\blur${glowBlur.toFixed(1)}}${buildWordTimedText(true)}`
+            );
+          }
+
+          const mainBord = isSolid ? 0 : metrics.strokePx;
+          lines.push(
+            `Dialogue: ${hasGlow ? 2 : 1},${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${baseTags}\\bord${mainBord.toFixed(2)}}${buildWordTimedText(false)}`
+          );
+        };
+
+        if (metrics.l1Lines.length > 0) {
+          emitCinematicAssLine({
+            subLines: metrics.l1Lines,
+            wordWindows: tl.l1Windows,
+            yPos: y1,
+            fontPx: metrics.l1FontPx,
+            letterPx: metrics.l1LetterSpacingPx,
+            isSolid: neonCfg.solidFirstLine,
+            colorAss: c1Ass,
+          });
+        }
+
+        if (metrics.l2Lines.length > 0) {
+          emitCinematicAssLine({
+            subLines: metrics.l2Lines,
+            wordWindows: tl.l2Windows,
+            yPos: y2,
+            fontPx: metrics.l2FontPx,
+            letterPx: metrics.l2LetterSpacingPx,
+            isSolid: !neonCfg.outlinedSecondLine,
+            colorAss: c2Ass,
+          });
+        }
+
+        continue;
+      }
+
       const curBeatIdx = beatPaletteIdx++;
+      const activeCapEmphasis = Array.isArray(aiEditDecisions)
+        ? aiEditDecisions.find(
+            (d) =>
+              d &&
+              d.enabled !== false &&
+              d.type === "caption-emphasis" &&
+              d.endTime > beat.start + offset &&
+              d.startTime < beat.end + offset
+          )
+        : undefined;
+      const capEmphasisBoost = activeCapEmphasis?.captionScaleBoost
+        ? clamp(Number(activeCapEmphasis.captionScaleBoost), 1.0, 1.35)
+        : 1;
+      const capEmphasisFsTag =
+        capEmphasisBoost > 1.02 ? `\\fs${Math.round(fontSize * capEmphasisBoost)}` : "";
+      const capEmphasisAssColor =
+        activeCapEmphasis?.captionHighlightColor &&
+        /^#[0-9a-fA-F]{6}$/.test(activeCapEmphasis.captionHighlightColor)
+          ? hexToAssBgr(activeCapEmphasis.captionHighlightColor).replace(/&$/, "")
+          : null;
       const beatHighlightAss =
-        style === "reaction-pop"
+        capEmphasisAssColor ||
+        (style === "reaction-pop"
           ? reactionPalette[curBeatIdx % reactionPalette.length]
-          : highlightAss;
+          : highlightAss);
 
       const rawText = (
         style === "hormozi" ||
@@ -2702,6 +2986,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
               ? `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\t(0,220,0.4,\\fscx100\\fscy100)}${escapeAssText(wt.text)}`
               : `{${italicTag}${speedMeta ? `\\c${wordTargetColor}&` : ""}\\fad(160,80)\\fscx97\\fscy97\\blur5\\t(0,220,0.4,\\fscx100\\fscy100\\blur0.2)}${escapeAssText(wt.text)}`;
           }
+          const singleWordBoostPrefix = capEmphasisFsTag ? `{${capEmphasisFsTag}}` : "";
           const singleWordSplitPrefix =
             customSplitY !== null && animation !== "slide-up"
               ? `{\\pos(${centerX},${targetY})}`
@@ -2715,11 +3000,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 animation === "ae-glow-drift"));
           if (emitWordGlow) {
             lines.push(
-              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},DefaultGlow,,0,0,0,,{\\blur11}${singleWordSplitPrefix}${toGlowLayerText(formattedWord)}`
+              `Dialogue: 0,${formatAssTime(wStart)},${formatAssTime(wEnd)},DefaultGlow,,0,0,0,,{\\blur11}${singleWordSplitPrefix}${singleWordBoostPrefix}${toGlowLayerText(formattedWord)}`
             );
           }
           lines.push(
-            `Dialogue: ${emitWordGlow ? 1 : 0},${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${singleWordSplitPrefix}${formattedWord}`
+            `Dialogue: ${emitWordGlow ? 1 : 0},${formatAssTime(wStart)},${formatAssTime(wEnd)},Default,,0,0,0,,${singleWordSplitPrefix}${singleWordBoostPrefix}${formattedWord}`
           );
           lastSingleWordEnd = wEnd;
         }
@@ -3030,6 +3315,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         customSplitY !== null && animation !== "slide-up"
           ? `{\\pos(${centerX},${targetY})}`
           : "";
+      const phraseBoostPrefix = capEmphasisFsTag ? `{${capEmphasisFsTag}}` : "";
       const finalFormatted = formatted;
       const emitPhraseGlow =
         Boolean(capAePalette) ||
@@ -3041,11 +3327,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
       if (emitPhraseGlow) {
         lines.push(
-          `Dialogue: 0,${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},DefaultGlow,,0,0,0,,{\\blur11}${splitPosPrefix}${toGlowLayerText(finalFormatted)}`
+          `Dialogue: 0,${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},DefaultGlow,,0,0,0,,{\\blur11}${splitPosPrefix}${phraseBoostPrefix}${toGlowLayerText(finalFormatted)}`
         );
       }
       lines.push(
-        `Dialogue: ${emitPhraseGlow ? 1 : 0},${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},Default,,0,0,0,,${splitPosPrefix}${finalFormatted}`
+        `Dialogue: ${emitPhraseGlow ? 1 : 0},${formatAssTime(effectiveRelStart)},${formatAssTime(effectiveRelEnd)},Default,,0,0,0,,${splitPosPrefix}${phraseBoostPrefix}${finalFormatted}`
       );
     }
   }
@@ -3248,6 +3534,8 @@ function buildViralFxFilters(opts: {
   outH: number;
   fps: number;
   clipDur: number;
+  clipStart?: number;
+  cropMode?: "fill" | "fit" | "split";
   colorGrade: "none" | "speed-crisp" | "viral-hdr" | "crisp-punch" | "cinematic" | "warm-glow" | "cool-neon" | "high-contrast";
   sharpness?: number;
   ccBrightness?: number;
@@ -3260,6 +3548,8 @@ function buildViralFxFilters(opts: {
   sfxFlashEvents?: Array<{ time: number; color: "green" | "red" }>;
   endingEffect: "none" | "busted" | "wasted" | "tbc";
   pulseTimes: number[];
+  aiEditDecisions?: AiEditDecision[];
+  cinematicSmokeBackdrop?: number;
 }): string[] {
   const filters: string[] = [];
   const {
@@ -3267,6 +3557,8 @@ function buildViralFxFilters(opts: {
     outH,
     fps,
     clipDur,
+    clipStart = 0,
+    cropMode = "fill",
     colorGrade,
     sharpness = 0,
     ccBrightness = 0,
@@ -3278,21 +3570,151 @@ function buildViralFxFilters(opts: {
     impactFlashMode = "auto",
     sfxFlashEvents = [],
     endingEffect,
-    pulseTimes,
+    pulseTimes: rawPulseTimes,
+    aiEditDecisions = [],
+    cinematicSmokeBackdrop = 0,
   } = opts;
 
   const hasEndingFx = endingEffect !== "none" && clipDur >= 2.2;
   const fxStartStr = (clipDur - 1.8).toFixed(2);
   const normalEnableExpr = hasEndingFx ? `lt(t\\,${fxStartStr})` : undefined;
 
+  const enabledDecisions = Array.isArray(aiEditDecisions)
+    ? aiEditDecisions
+        .filter(
+          (d) =>
+            d &&
+            d.enabled !== false &&
+            Number.isFinite(d.startTime) &&
+            Number.isFinite(d.endTime) &&
+            d.endTime > clipStart &&
+            d.startTime < clipStart + clipDur
+        )
+        .map((d) => {
+          const s = Math.max(0, Number(d.startTime) - clipStart);
+          const e = Math.min(clipDur, Math.max(s + 0.08, Number(d.endTime) - clipStart));
+          return { d, s, e };
+        })
+    : [];
+
+  const unchangedWindows = enabledDecisions
+    .filter(({ d }) => d.type === "unchanged")
+    .map(({ s, e }) => ({ s, e }));
+  const isInsideUnchanged = (t: number) =>
+    unchangedWindows.some((w) => t >= w.s && t <= w.e);
+
+  const pulseTimes = rawPulseTimes.filter((pt) => !isInsideUnchanged(pt));
+
+  // Collect AI Auto-Edit stage zoom/punch-in/crop/whip-zoom terms
+  const stageZoomTerms: string[] = [];
+  const focusXWindows: Array<{ s: number; e: number; val: number }> = [];
+  const focusYWindows: Array<{ s: number; e: number; val: number }> = [];
+  const decisionShakeWindows: Array<{ s: number; e: number }> = [];
+  const glitchWindows: Array<{ s: number; e: number }> = [];
+  const fadeBlackWindows: Array<{ s: number; e: number }> = [];
+  const decisionFlashEvents: Array<{ start: number; end: number; color: "green" | "red" | "gold" }> = [];
+
+  for (const { d, s, e } of enabledDecisions) {
+    if (hasEndingFx && s >= clipDur - 1.8) continue;
+    const isPaneSpecific = cropMode === "split" && (d.targetPane === "top" || d.targetPane === "bottom");
+
+    if ((d.type === "zoom" || d.type === "punch-in" || d.type === "reaction") && !isPaneSpecific) {
+      const tz = clamp(
+        Number(d.zoomScale ?? (d.type === "punch-in" ? 1.28 : d.type === "reaction" ? 1.22 : 1.18)),
+        1,
+        2.35
+      );
+      const delta = tz - 1;
+      const dur = Math.max(0.08, e - s);
+      const a = Math.min(d.type === "punch-in" ? 0.08 : 0.28, dur * 0.45);
+      const r = Math.min(d.type === "punch-in" ? 0.14 : 0.28, dur * 0.45);
+      if (delta > 0.01) {
+        stageZoomTerms.push(
+          `${delta.toFixed(3)}*between(it\\,${s.toFixed(2)}\\,${e.toFixed(2)})*min(1\\,max(0\\,(it-${s.toFixed(2)})/${Math.max(0.03, a).toFixed(2)}))*min(1\\,max(0\\,(${e.toFixed(2)}-it)/${Math.max(0.03, r).toFixed(2)}))`
+        );
+      }
+      if (typeof d.targetX === "number") {
+        focusXWindows.push({ s, e, val: clamp(d.targetX, 0.05, 0.95) });
+      }
+      if (typeof d.targetY === "number") {
+        focusYWindows.push({ s, e, val: clamp(d.targetY, 0.05, 0.95) });
+      }
+      if (d.impactShake) {
+        decisionShakeWindows.push({ s, e: Math.min(e, s + 0.34) });
+      }
+      if (d.flashColor) {
+        decisionFlashEvents.push({
+          start: s,
+          end: Math.min(e, s + 0.24),
+          color: d.flashColor === "auto" ? "gold" : d.flashColor,
+        });
+      }
+    } else if (d.type === "crop" && !isPaneSpecific) {
+      if (typeof d.zoomScale === "number" && d.zoomScale > 1.01) {
+        const delta = clamp(d.zoomScale, 1, 2.35) - 1;
+        stageZoomTerms.push(
+          `${delta.toFixed(3)}*between(it\\,${s.toFixed(2)}\\,${e.toFixed(2)})`
+        );
+      }
+      if (typeof d.targetX === "number") {
+        focusXWindows.push({ s, e, val: clamp(d.targetX, 0.05, 0.95) });
+      }
+      if (typeof d.targetY === "number") {
+        focusYWindows.push({ s, e, val: clamp(d.targetY, 0.05, 0.95) });
+      }
+    } else if (d.type === "transition") {
+      const tType = d.transitionType || "flash-cut";
+      const tDur = Math.max(0.12, Math.min(e - s, 0.34));
+      const tEnd = s + tDur;
+      if (tType === "whip-zoom") {
+        stageZoomTerms.push(
+          `0.24*between(it\\,${s.toFixed(2)}\\,${tEnd.toFixed(2)})*sin(PI*(it-${s.toFixed(2)})/${tDur.toFixed(2)})`
+        );
+      } else if (tType === "flash-cut") {
+        decisionFlashEvents.push({
+          start: s,
+          end: tEnd,
+          color: d.flashColor === "green" ? "green" : d.flashColor === "red" ? "red" : "gold",
+        });
+      } else if (tType === "glitch") {
+        glitchWindows.push({ s, e: tEnd });
+        decisionShakeWindows.push({ s, e: tEnd });
+        decisionFlashEvents.push({ start: s, end: tEnd, color: "red" });
+      } else if (tType === "fade-black") {
+        fadeBlackWindows.push({ s, e: tEnd });
+      }
+    } else if (d.type === "scene" && d.transitionType && d.transitionType !== "cut") {
+      const tEnd = Math.min(e, s + 0.22);
+      if (d.transitionType === "whip-zoom") {
+        stageZoomTerms.push(
+          `0.16*between(it\\,${s.toFixed(2)}\\,${tEnd.toFixed(2)})*sin(PI*(it-${s.toFixed(2)})/${Math.max(0.08, tEnd - s).toFixed(2)})`
+        );
+      } else if (d.transitionType === "flash-cut") {
+        decisionFlashEvents.push({ start: s, end: tEnd, color: "gold" });
+      }
+    }
+  }
+
+  const allShakeWindows = [
+    ...(impactShake ? pulseTimes.map((pt) => ({ s: pt, e: pt + 0.24 })) : []),
+    ...decisionShakeWindows,
+  ];
+  const hasStageZoom =
+    (beatPulse && pulseTimes.length > 0) ||
+    stageZoomTerms.length > 0 ||
+    focusXWindows.length > 0 ||
+    focusYWindows.length > 0;
+  const hasStageShake = allShakeWindows.length > 0 || glitchWindows.length > 0;
+
   // Motion transforms run first on clean source geometry at native FPS (up to 60fps)
-  if ((beatPulse || impactShake) && pulseTimes.length > 0) {
+  if (hasStageZoom || hasStageShake) {
     const safeFps = Math.round(clamp(fps || 30, 24, 60));
     const amp = Math.max(4, Math.round(outW * 0.009));
 
-    if (!beatPulse && impactShake) {
-      const shakeActiveCrop = `(${pulseTimes
-        .map((pt) => `between(t,${pt},${(pt + 0.24).toFixed(2)})`)
+    if (!hasStageZoom && hasStageShake) {
+      const shakeActiveCrop = `(${allShakeWindows
+        .slice(0, 14)
+        .map((w) => `between(t\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
         .join("+")})`;
       const padW = even(Math.round(outW * 1.04));
       const padH = even(Math.round(outH * 1.04));
@@ -3300,22 +3722,49 @@ function buildViralFxFilters(opts: {
         `scale=${padW}:${padH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,crop=w=${outW}:h=${outH}:x='(iw-${outW})/2+${amp}*min(1\\,${shakeActiveCrop})*sin(t*62)':y='(ih-${outH})/2+${amp}*min(1\\,${shakeActiveCrop})*cos(t*54)',setsar=1`
       );
     } else {
-      // Match ClipPlayer.tsx: peak around pt + 0.10, half-width 0.14
-      const zTerms = beatPulse
-        ? pulseTimes
-            .map((pt) => `0.08*max(0\\,1-abs(it-${(pt + 0.1).toFixed(2)})/0.14)`)
-            .join("+")
-        : "";
-      const zExpr = zTerms ? `min(1.16,1+${zTerms})` : "1.04";
-      const shakeActive = impactShake
-        ? `(${pulseTimes.map((pt) => `between(it,${pt},${(pt + 0.24).toFixed(2)})`).join("+")})`
-        : "0";
-      const xExpr = impactShake
-        ? `iw/2-(iw/zoom/2)+${amp}*min(1\\,${shakeActive})*sin(it*62)`
-        : "iw/2-(iw/zoom/2)";
-      const yExpr = impactShake
-        ? `ih/2-(ih/zoom/2)+${amp}*min(1\\,${shakeActive})*cos(it*54)`
-        : "ih/2-(ih/zoom/2)";
+      const pulseZoomTerms =
+        beatPulse && pulseTimes.length > 0
+          ? pulseTimes.map((pt) => `0.08*max(0\\,1-abs(it-${(pt + 0.1).toFixed(2)})/0.14)`)
+          : [];
+      const allZoomTerms = [...pulseZoomTerms, ...stageZoomTerms].slice(0, 18);
+      const rawZoomDelta = allZoomTerms.length > 0 ? `(${allZoomTerms.join("+")})` : "0";
+      const unchangedMask =
+        unchangedWindows.length > 0
+          ? `(1-min(1\\,${unchangedWindows
+              .slice(0, 6)
+              .map((w) => `between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
+              .join("+")}))`
+          : "1";
+      const zExpr = allZoomTerms.length > 0 ? `min(2.35\\,1+${rawZoomDelta}*${unchangedMask})` : "1.02";
+
+      let fxExpr = "0.5";
+      for (let i = focusXWindows.length - 1; i >= 0; i--) {
+        const w = focusXWindows[i];
+        fxExpr = `if(between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})\\,${w.val.toFixed(3)}\\,${fxExpr})`;
+      }
+      let fyExpr = "0.5";
+      for (let i = focusYWindows.length - 1; i >= 0; i--) {
+        const w = focusYWindows[i];
+        fyExpr = `if(between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})\\,${w.val.toFixed(3)}\\,${fyExpr})`;
+      }
+
+      const shakeActive =
+        allShakeWindows.length > 0
+          ? `(${allShakeWindows
+              .slice(0, 14)
+              .map((w) => `between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
+              .join("+")})`
+          : "0";
+      const baseX = `max(0\\,min(iw-iw/zoom\\,(${fxExpr})*iw-(iw/zoom)/2))`;
+      const baseY = `max(0\\,min(ih-ih/zoom\\,(${fyExpr})*ih-(ih/zoom)/2))`;
+      const xExpr =
+        allShakeWindows.length > 0
+          ? `max(0\\,min(iw-iw/zoom\\,${baseX}+${amp}*min(1\\,${shakeActive})*${unchangedMask}*sin(it*62)))`
+          : baseX;
+      const yExpr =
+        allShakeWindows.length > 0
+          ? `max(0\\,min(ih-ih/zoom\\,${baseY}+${amp}*min(1\\,${shakeActive})*${unchangedMask}*cos(it*54)))`
+          : baseY;
 
       filters.push(
         `fps=${safeFps},zoompan=z='${zExpr}':d=1:x='${xExpr}':y='${yExpr}':s=${outW}x${outH}:fps=${safeFps},setpts=PTS-STARTPTS`
@@ -3379,11 +3828,9 @@ function buildViralFxFilters(opts: {
     safeSharp > 0;
 
   if (hasNormalRgbColor || hasEndingFx) {
-    // Convert once to RGB using exact BT.709 limited-range source matrix so CSS filter math matches browser pixel-for-pixel
     filters.push("scale=in_color_matrix=auto:in_range=auto:flags=bicubic,format=rgb24");
 
     if (hasNormalRgbColor) {
-      // Compose preset -> CC sliders -> sharpness clarity in CSS multiplicative order
       const combinedContrast = presetC * ccC * sharpC;
       const combinedBrightness = presetB * ccB;
       const combinedSaturate = presetS * ccS * sharpS;
@@ -3400,7 +3847,6 @@ function buildViralFxFilters(opts: {
     }
 
     if (hasEndingFx) {
-      // Ending FX replaces normal grading with ClipPlayer's `saturate(0.18) contrast(1.22) brightness(0.82)`
       filters.push(
         ...buildCssRgbStageFilters({
           contrast: 1.22,
@@ -3416,14 +3862,13 @@ function buildViralFxFilters(opts: {
     filters.push("scale=out_color_matrix=bt709:out_range=tv:flags=bicubic,format=yuv420p");
   }
 
-  // Apply gentle unsharp ONLY when user enables Sharpness slider (never artificially over-sharpen speed-crisp)
   if (safeSharp > 0) {
     const sliderUnsharpLuma = Math.min(0.85, (safeSharp / 100) * 0.75);
     const sharpEnable = normalEnableExpr ? `:enable='${normalEnableExpr}'` : "";
     filters.push(`unsharp=3:3:${sliderUnsharpLuma.toFixed(2)}:3:3:0.0${sharpEnable}`);
   }
 
-  // Impact & SFX Flashes: time-decaying highlight boost (gamma < 1 keeps black=0!) + soft radial vignette/tint (no flat opaque veil)
+  // Impact, SFX & Auto-Edit Flashes
   const allFlashEvents: Array<{ start: number; end: number; color: "green" | "red" | "gold" }> = [];
   const flashCenters: number[] = [];
 
@@ -3449,17 +3894,21 @@ function buildViralFxFilters(opts: {
     allFlashEvents.push({ start, end, color: ev.color });
   }
 
+  for (const ev of decisionFlashEvents) {
+    if (isInsideUnchanged(ev.start)) continue;
+    flashCenters.push(ev.start + 0.04);
+    allFlashEvents.push(ev);
+  }
+
   if (flashCenters.length > 0) {
     const flashTerms = flashCenters
       .slice(0, 16)
       .map((ct) => `max(0\\,1-abs(t-${ct.toFixed(2)})/0.14)`)
       .join("+");
     const flashEnv = `min(1\\,${flashTerms})`;
-    // Pure black stays pure black via gamma < 1 while midtones/highlights pop like CSS brightness(1.18) saturate(1.24)
     filters.push(
       `eq=gamma='1-0.18*${flashEnv}':saturation='1+0.24*${flashEnv}':eval=frame`
     );
-    // Two-step decay matching CSS mix-blend-screen radial glow fade (strong burst first 0.09s, soft tail 0.15s)
     for (const ev of allFlashEvents.slice(0, 16)) {
       const mid = Math.min(ev.end, ev.start + 0.09);
       const peakHex =
@@ -3485,9 +3934,30 @@ function buildViralFxFilters(opts: {
     }
   }
 
+  // Fade-black transitions
+  for (const fb of fadeBlackWindows.slice(0, 8)) {
+    const tDur = Math.max(0.12, fb.e - fb.s);
+    const p1 = fb.s + tDur * 0.28;
+    const p2 = fb.s + tDur * 0.72;
+    filters.push(
+      `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=0x000000@0.42:t=fill:enable='between(t,${fb.s.toFixed(2)},${p1.toFixed(2)})'`,
+      `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=0x000000@0.88:t=fill:enable='between(t,${p1.toFixed(2)},${p2.toFixed(2)})'`,
+      `drawbox=x=0:y=0:w=${outW}:h=${outH}:color=0x000000@0.42:t=fill:enable='between(t,${p2.toFixed(2)},${fb.e.toFixed(2)})'`
+    );
+  }
+
   if (hasEndingFx) {
     const tintHex = endingEffect === "wasted" ? "0x2A0808@0.32" : "0x0A2A33@0.38";
     filters.push(`drawbox=x=0:y=0:w=${outW}:h=${outH}:color=${tintHex}:t=fill:enable='gte(t,${fxStartStr})'`);
+  }
+
+  if (cinematicSmokeBackdrop > 0.05) {
+    const bInt = clamp(cinematicSmokeBackdrop, 0.2, 1.0);
+    filters.push(
+      `eq=brightness=${(-0.18 * bInt).toFixed(3)}:contrast=${(1 + 0.14 * bInt).toFixed(3)}:saturation=${(1 + 0.08 * bInt).toFixed(3)}`,
+      `colorbalance=rs=${(0.18 * bInt).toFixed(3)}:gs=${(0.03 * bInt).toFixed(3)}:bs=${(-0.14 * bInt).toFixed(3)}:rm=${(0.09 * bInt).toFixed(3)}:bm=${(-0.08 * bInt).toFixed(3)}`,
+      `vignette=angle=${(Math.PI / (3.1 - 0.7 * bInt)).toFixed(3)}`
+    );
   }
 
   return filters;
@@ -3497,6 +3967,7 @@ async function analyzeWithGemini(
   project: ProjectInternal,
   settings: {
     videoMode?: "standard" | "streamer";
+    autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
     maxDuration?: number;
@@ -3520,6 +3991,7 @@ async function analyzeWithGeminiInner(
   project: ProjectInternal,
   settings: {
     videoMode?: "standard" | "streamer";
+    autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
     maxDuration?: number;
@@ -4261,7 +4733,7 @@ Instructions:
           }
         }
 
-        if (!quotaStopped && autoSfx) {
+        if (!quotaStopped && autoSfx && !settings.autoEditStyle) {
           try {
             const cues = await generateAutoSfxForClip(project, {
               startTime: clip.startTime,
@@ -4283,6 +4755,19 @@ Instructions:
               break;
             }
             // Keep clip valid even if individual SFX generation fails
+          }
+        }
+
+        if (!quotaStopped && settings.autoEditStyle) {
+          onStage?.(`Building AI Auto-Edit timeline (${settings.autoEditStyle})...`);
+          try {
+            const autoEdited = await runAiAutoEditForClip(project, clip, settings.autoEditStyle);
+            Object.assign(clip, autoEdited.updatedFields);
+          } catch (err) {
+            if (isQuotaError(err)) {
+              quotaStopped = true;
+              break;
+            }
           }
         }
       }
@@ -5081,12 +5566,16 @@ Strict Accuracy Rules:
       },
     });
   } catch (err) {
-    if (verbatimTranscript && speechWindows.length > 0) {
-      // Distribute verified verbatim ASR words proportionally across real detected 10ms speech bursts
+    if (verbatimTranscript) {
+      const effectiveWindows =
+        speechWindows.length > 0
+          ? speechWindows
+          : [{ start: 0.05, end: Math.max(0.25, segDur - 0.05) }];
+      // Distribute verified verbatim ASR words proportionally across detected speech bursts
       const words = verbatimTranscript.split(/\s+/).filter(Boolean);
       const totalSpeechDur = Math.max(
         0.2,
-        speechWindows.reduce((acc, w) => acc + Math.max(0.05, w.end - w.start), 0)
+        effectiveWindows.reduce((acc, w) => acc + Math.max(0.05, w.end - w.start), 0)
       );
       const weights = words.map((w) => Math.max(2, w.replace(/[^a-z0-9]/gi, "").length) + 1.5);
       const totalWeight = Math.max(1, weights.reduce((a, b) => a + b, 0));
@@ -5095,14 +5584,14 @@ Strict Accuracy Rules:
       let speechPos = 0;
       const mapSpeechOffsetToTime = (offset: number): number => {
         let acc = 0;
-        for (const w of speechWindows) {
+        for (const w of effectiveWindows) {
           const wDur = Math.max(0.05, w.end - w.start);
           if (offset <= acc + wDur) {
             return Number((w.start + (offset - acc)).toFixed(3));
           }
           acc += wDur;
         }
-        return speechWindows[speechWindows.length - 1].end;
+        return effectiveWindows[effectiveWindows.length - 1].end;
       };
 
       for (let i = 0; i < words.length; i++) {
@@ -5110,7 +5599,7 @@ Strict Accuracy Rules:
         const tStart = snapTimestampToSpeechWindow(
           mapSpeechOffsetToTime(speechPos),
           "start",
-          speechWindows,
+          effectiveWindows,
           vocalOnsets,
           0.08
         );
@@ -5832,6 +6321,1008 @@ Voiceover-Synced Placement Rules:
   }
 }
 
+interface ClipMultimodalSignals {
+  sceneCuts: number[]; // abs timestamps
+  audioPeaks: Array<{ time: number; db: number; label: string }>;
+  calmWindows: Array<{ start: number; end: number }>;
+  speechWindows: Array<{ start: number; end: number }>;
+  keyframes: Array<{ time: number; inlineData: { mimeType: string; data: string } }>;
+  audioPart: { inlineData: { mimeType: string; data: string } } | null;
+}
+
+async function extractClipVisualAndAudioSignals(
+  project: ProjectInternal,
+  startTime: number,
+  endTime: number
+): Promise<ClipMultimodalSignals> {
+  const projWorkDir = path.join(WORK_DIR, project.id);
+  fs.mkdirSync(projWorkDir, { recursive: true });
+  const runId = crypto.randomBytes(4).toString("hex");
+  const clipDur = Math.max(0.5, endTime - startTime);
+  const fastSeek = Math.max(0, startTime - 2);
+  const fineSeek = startTime - fastSeek;
+
+  const tempPaths: string[] = [];
+  const wavPath = path.join(projWorkDir, `ae_wav_${runId}.wav`);
+  const mp3Path = path.join(projWorkDir, `ae_mp3_${runId}.mp3`);
+  tempPaths.push(wavPath, mp3Path);
+
+  const sceneCuts: number[] = [];
+  const audioPeaks: Array<{ time: number; db: number; label: string }> = [];
+  const calmWindows: Array<{ start: number; end: number }> = [];
+  const speechWindows: Array<{ start: number; end: number }> = [];
+  let audioPart: { inlineData: { mimeType: string; data: string } } | null = null;
+
+  try {
+    // 1. Acoustic RMS + peak + calm-window analysis (in parallel with FFmpeg scene detection)
+    const audioPromise = (async () => {
+      if (!project.hasAudio) return;
+      await execFileAsync(FFMPEG_BIN, [
+        "-y",
+        "-ss",
+        fastSeek.toFixed(3),
+        "-i",
+        project.filePath,
+        "-ss",
+        fineSeek.toFixed(3),
+        "-t",
+        clipDur.toFixed(3),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-c:a",
+        "pcm_s16le",
+        wavPath,
+      ]).catch(() => undefined);
+
+      if (fs.existsSync(wavPath) && fs.statSync(wavPath).size > 44) {
+        const env = await analyzeWavSpeechEnvelope(wavPath, clipDur);
+        for (const sw of env.speechWindows) {
+          speechWindows.push({
+            start: Number((startTime + sw.start).toFixed(2)),
+            end: Number((startTime + sw.end).toFixed(2)),
+          });
+        }
+        // Compute 100ms RMS blocks from 10ms rmsDbs
+        const blocks: Array<{ relTime: number; db: number }> = [];
+        for (let i = 0; i < env.rmsDbs.length; i += 10) {
+          const slice = env.rmsDbs.slice(i, i + 10);
+          if (slice.length === 0) continue;
+          const maxDb = Math.max(...slice);
+          blocks.push({ relTime: (i * 10) / 1000, db: maxDb });
+        }
+        const sortedBlocks = [...blocks].sort((a, b) => b.db - a.db);
+        const peakFloor = Math.max(env.threshDb + 4.5, (sortedBlocks[0]?.db ?? -18) - 10);
+        for (const blk of sortedBlocks) {
+          if (audioPeaks.length >= 8) break;
+          if (blk.db < peakFloor) break;
+          const absT = Number((startTime + blk.relTime).toFixed(2));
+          if (absT < startTime + 0.15 || absT > endTime - 0.15) continue;
+          if (audioPeaks.some((p) => Math.abs(p.time - absT) < 1.35)) continue;
+          audioPeaks.push({
+            time: absT,
+            db: Number(blk.db.toFixed(1)),
+            label: blk.db >= -10 ? "Loud spike / hype peak" : "Vocal emphasis peak",
+          });
+        }
+        audioPeaks.sort((a, b) => a.time - b.time);
+
+        // Identify calm segments >= 1.8s without high peaks so AI knows where footage can stay clean
+        const calmThresh = env.threshDb + 2.5;
+        let calmStart: number | null = null;
+        for (const blk of blocks) {
+          const isQuiet = blk.db <= calmThresh;
+          if (isQuiet && calmStart === null) {
+            calmStart = blk.relTime;
+          } else if (!isQuiet && calmStart !== null) {
+            if (blk.relTime - calmStart >= 1.8) {
+              calmWindows.push({
+                start: Number((startTime + calmStart).toFixed(2)),
+                end: Number((startTime + blk.relTime).toFixed(2)),
+              });
+            }
+            calmStart = null;
+          }
+        }
+      }
+
+      if (clipDur <= 90) {
+        await execFileAsync(FFMPEG_BIN, [
+          "-y",
+          "-ss",
+          fastSeek.toFixed(3),
+          "-i",
+          project.filePath,
+          "-ss",
+          fineSeek.toFixed(3),
+          "-t",
+          clipDur.toFixed(3),
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-b:a",
+          "32k",
+          mp3Path,
+        ]).catch(() => undefined);
+        if (fs.existsSync(mp3Path)) {
+          const st = fs.statSync(mp3Path);
+          if (st.size > 0 && st.size <= 8 * 1024 * 1024) {
+            audioPart = {
+              inlineData: { mimeType: "audio/mp3", data: fs.readFileSync(mp3Path).toString("base64") },
+            };
+          }
+        }
+      }
+    })();
+
+    // 2. FFmpeg visual scene-cut detection
+    const scenePromise = (async () => {
+      try {
+        const { stderr } = await execFileAsync(
+          FFMPEG_BIN,
+          [
+            "-ss",
+            fastSeek.toFixed(3),
+            "-i",
+            project.filePath,
+            "-ss",
+            fineSeek.toFixed(3),
+            "-t",
+            clipDur.toFixed(3),
+            "-vf",
+            "scale=320:-2,select='gt(scene\\,0.22)',showinfo",
+            "-f",
+            "null",
+            "-",
+          ],
+          { timeout: 25000 }
+        );
+        const matches = stderr.matchAll(/pts_time:([0-9.]+)/g);
+        for (const m of matches) {
+          const rel = Number(m[1]);
+          if (!Number.isFinite(rel) || rel < 0.35 || rel > clipDur - 0.35) continue;
+          const abs = Number((startTime + rel).toFixed(2));
+          if (sceneCuts.length === 0 || abs - sceneCuts[sceneCuts.length - 1] >= 1.2) {
+            sceneCuts.push(abs);
+          }
+          if (sceneCuts.length >= 10) break;
+        }
+      } catch {
+        // Scene detection is best-effort
+      }
+    })();
+
+    await Promise.all([audioPromise, scenePromise]);
+
+    // 3. Visual keyframes: sample evenly across the clip + top audio peak timestamps (max 9 frames)
+    const sampleTimesSet: number[] = [];
+    const evenCount = Math.min(7, Math.max(4, Math.round(clipDur / 4)));
+    for (let i = 0; i < evenCount; i++) {
+      const t = startTime + ((i + 0.5) / evenCount) * clipDur;
+      sampleTimesSet.push(Number(clamp(t, startTime + 0.15, endTime - 0.15).toFixed(2)));
+    }
+    for (const pk of audioPeaks.slice(0, 3)) {
+      if (!sampleTimesSet.some((t) => Math.abs(t - pk.time) < 0.75)) {
+        sampleTimesSet.push(pk.time);
+      }
+    }
+    const sampleTimes = sampleTimesSet.sort((a, b) => a - b).slice(0, 9);
+
+    const keyframes: Array<{ time: number; inlineData: { mimeType: string; data: string } }> = [];
+    for (let i = 0; i < sampleTimes.length; i += 3) {
+      const batch = sampleTimes.slice(i, i + 3);
+      await Promise.all(
+        batch.map(async (ts, bi) => {
+          const idx = i + bi;
+          const frameFile = path.join(projWorkDir, `ae_kf_${runId}_${idx}.jpg`);
+          tempPaths.push(frameFile);
+          try {
+            await execFileAsync(FFMPEG_BIN, [
+              "-y",
+              "-ss",
+              ts.toFixed(2),
+              "-i",
+              project.filePath,
+              "-frames:v",
+              "1",
+              "-vf",
+              "scale=480:-2",
+              "-q:v",
+              "6",
+              frameFile,
+            ]);
+            if (fs.existsSync(frameFile)) {
+              keyframes.push({
+                time: ts,
+                inlineData: {
+                  mimeType: "image/jpeg",
+                  data: fs.readFileSync(frameFile).toString("base64"),
+                },
+              });
+            }
+          } catch {
+            // Skip failed frame
+          }
+        })
+      );
+    }
+    keyframes.sort((a, b) => a.time - b.time);
+
+    return {
+      sceneCuts,
+      audioPeaks,
+      calmWindows: calmWindows.slice(0, 4),
+      speechWindows: speechWindows.slice(0, 20),
+      keyframes,
+      audioPart,
+    };
+  } finally {
+    for (const p of tempPaths) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+async function runAiAutoEditForClip(
+  project: ProjectInternal,
+  clip: ClipCandidate,
+  style: AiEditStyle
+): Promise<{
+  updatedFields: Partial<ClipCandidate>;
+  summary: string;
+  decisionsCount: number;
+}> {
+  const ai = getAiClientOrNull();
+  const safeStart = clamp(Number(clip.startTime) || 0, 0, Math.max(0, project.duration - 1));
+  const safeEnd = clamp(Number(clip.endTime) || project.duration, safeStart + 1, project.duration);
+  const clipDur = Math.max(1, safeEnd - safeStart);
+
+  // Ensure real synced captions exist if project has audio
+  let workingCaptions: CaptionBeat[] = Array.isArray(clip.captions) ? [...clip.captions] : [];
+  if (workingCaptions.length === 0 && project.hasAudio) {
+    try {
+      const hint = [clip.title, project.analysisSettings?.focusTopic || ""].filter(Boolean).join(" · ");
+      workingCaptions = await generateClipCaptionsWithGemini(
+        project,
+        safeStart,
+        safeEnd,
+        hint,
+        clip.subtitleLanguage || "auto"
+      );
+    } catch {
+      // Proceed cleanly even if caption sync fails
+    }
+  }
+
+  const signals = await extractClipVisualAndAudioSignals(project, safeStart, safeEnd);
+
+  const beatsText = workingCaptions
+    .slice(0, 45)
+    .map(
+      (b, idx) =>
+        `#${idx} [${b.start.toFixed(2)}s-${b.end.toFixed(2)}s]: "${b.text}"${
+          b.emphasisWord ? ` (emphasis: ${b.emphasisWord})` : ""
+        }`
+    )
+    .join("\n");
+
+  const styleMeta = AI_EDIT_STYLES.find((s) => s.id === style) || AI_EDIT_STYLES[0];
+  const catalogList = SFX_CATALOG_SERVER.map((s) => `- "${s.id}": ${s.label} — ${s.vibe}`).join("\n");
+
+  const styleBlueprint =
+    style === "streamer-reaction"
+      ? `TARGET STYLE: STREAMER REACTION (inspired by IShowSpeed GTA 6 reference viral editing):
+- Inspect keyframes to detect whether BOTH a streamer facecam and gameplay/content exist in the frame.
+- If a facecam is detected: set base cropMode="split", splitDivider=false, splitRatio between 0.38 and 0.45, facecamRegion normalized {x, y, zoom} for top pane, gameplayRegion normalized {x, y, zoom} for bottom pane.
+- Mid-clip during the SINGLE biggest reaction peak, you may add a "punch-in" or "crop" decision switching cropMode="fill" onto the facecam (targetX=facecam.x, targetY=facecam.y, zoomScale=1.28) for 1.5-2.5s, then return or keep split!
+- Configure captionStyle="speed-viral" (multi-color white/green/yellow/cyan/red emphasis), captionAnimation="blur-slam", captionPosition="middle", captionSize="md", captionMode="phrase".
+- Configure colorGrade="speed-crisp", sharpness=65, ccBrightness=2, ccContrast=10, ccSaturation=12, beatPulse=true, impactShake=true, impactFlash=true.
+- Place energetic reaction zooms, gaming event "overlay" callouts, "caption-emphasis" on hype phrases, "transition" ("flash-cut" / "whip-zoom" / "glitch") at major shifts, AND explicit "unchanged" segments during calm setup dialogue so effects never feel random.`
+      : style === "viral-podcast"
+      ? `TARGET STYLE: VIRAL PODCAST (speaker-focused retention edit):
+- Detect active speakers in keyframes and set base cropMode="fill" with accurate focusX (0.0-1.0) centering the primary speaker.
+- When the camera angle or active speaker shifts (seen in keyframes/sceneCuts), emit a "crop" decision with updated targetX (and/or transitionType="cut" or "whip-zoom") so the speaker stays framed cleanly.
+- On bold claims, curiosity hooks, numbers, or emotional laughs/reactions, emit "punch-in" (zoomScale 1.16 to 1.32 targeting the speaker's face) or "reaction" decisions.
+- Configure captionStyle="hormozi" (or "ae-white-halo" for clean premium tone), captionAnimation="word-pop" (or "ae-word-blur"), captionPosition="bottom", captionSize="md", captionMode="phrase".
+- Configure colorGrade="viral-hdr", sharpness=42, ccBrightness=2, ccContrast=8, ccSaturation=8, beatPulse=true, impactShake=false, impactFlash=false.
+- Emphasize key phrases with "caption-emphasis" (1-2 key moments), add 1-2 crisp curiosity hook "overlay" texts, include clean "unchanged" intervals during normal conversational flow, and keep SFX tasteful ("shocked", "ding", "rizz", "bruh").`
+      : `TARGET STYLE: GAMING HIGHLIGHTS (gameplay-first high-impact montage/clip):
+- Focus on gameplay action center from keyframes (set gameplayRegion / focusX toward main character/HUD action; if a facecam corner is present, optionally set cropMode="split" with splitRatio=0.30 top facecam + 0.70 gameplay, otherwise cropMode="fill" focused on action).
+- Configure captionStyle="reaction-pop" (or "ae-crimson-halo"), captionAnimation="zoom-slam" (or "ae-crimson-split"), captionPosition="middle", captionSize="md", captionMode="phrase".
+- Configure colorGrade="crisp-punch", sharpness=70, ccBrightness=2, ccContrast=12, ccSaturation=14, beatPulse=true, impactShake=true, impactFlash=true.
+- Emit "zoom" / "punch-in" onto clutch gameplay events, intense "transition" cuts ("whip-zoom", "flash-cut", "glitch") on real sceneCuts and peak kills/crashes, dramatic short "overlay" callouts ("NO WAY", "CLUTCH", "BUSTED"), "caption-emphasis" on hype exclamations, synced gaming SFX ("boom", "core", "metal-gear-alert", "ding", "lego-die"), and explicit "unchanged" calm windows before big drops.`;
+
+  const promptText = `You are the AI Auto-Edit Director inside KlipCut Studio. You are analyzing REAL visual keyframes, REAL measured audio RMS peaks, REAL FFmpeg scene cuts, and the spoken transcript/captions of a ${clipDur.toFixed(2)}s clip [${safeStart.toFixed(2)}s to ${safeEnd.toFixed(2)}s] in a ${project.width}x${project.height} source video.
+
+Selected Editing Style: ${styleMeta.label} (${style})
+${styleBlueprint}
+
+Clip Context:
+- Title: "${clip.title}"
+- Hook: "${clip.hook}"
+- Aspect Ratio: "${clip.aspectRatio || "9:16"}"
+
+Measured Multimodal Signals (ABSOLUTE video timeline seconds in [${safeStart.toFixed(2)}, ${safeEnd.toFixed(2)}]):
+- Keyframe timestamps attached as images (in order): [${signals.keyframes.map((k) => `${k.time.toFixed(2)}s`).join(", ")}]
+- FFmpeg detected visual scene cuts: [${signals.sceneCuts.map((t) => `${t.toFixed(2)}s`).join(", ") || "none detected"}]
+- Acoustic RMS intensity peaks: [${signals.audioPeaks.map((p) => `${p.time.toFixed(2)}s (${p.db}dB: ${p.label})`).join(", ") || "none detected"}]
+- Calm / low-energy audio windows (candidates for "unchanged" clean holds): [${signals.calmWindows.map((w) => `${w.start.toFixed(2)}s-${w.end.toFixed(2)}s`).join(", ") || "none"}]
+- Caption Beats:
+${beatsText || "(No dialogue captions detected)"}
+
+Available SFX IDs (only use when natural):
+${catalogList}
+
+CRITICAL INSTRUCTIONS:
+1. Perform real multimodal video understanding from the keyframes + audio/transcript:
+   - Identify whether there is a facecam overlay + gameplay region, or full-screen speaker(s), and provide accurate normalized coordinates x,y in [0.0, 1.0] (e.g., top-left facecam at x=0.14, y=0.22; bottom-left facecam at x=0.14, y=0.80; centered speaker at x=0.50, y=0.38).
+   - List key visual scenes, emotional speaker reactions, and gameplay/action events with timestamps.
+2. Produce between 5 and 14 non-random, signal-anchored editing decisions across [${safeStart.toFixed(2)}, ${safeEnd.toFixed(2)}]:
+   - Every decision type MUST be one of: "scene", "zoom", "punch-in", "crop", "split-screen", "transition", "reaction", "caption-emphasis", "overlay", "unchanged".
+   - Anchor zoom/punch-in/reaction/transition decisions directly to the measured audioPeaks, sceneCuts, reactions, or gameplayEvents above (do NOT space effects blindly or randomly).
+   - Include at least 1 explicit "unchanged" decision covering a calm/conversational moment where footage should hold clean without artificial zoom/shake.
+   - All decision timestamps MUST satisfy ${safeStart.toFixed(2)} <= startTime < endTime <= ${safeEnd.toFixed(2)}.
+   - For "zoom" or "punch-in", specify zoomScale (1.12 to 1.65), targetX (0-1), targetY (0-1), and optionally targetPane ("stage" | "top" | "bottom") and impactShake/flashColor if peak impact.
+   - For "transition", specify transitionType ("flash-cut" | "whip-zoom" | "fade-black" | "glitch" | "cut") over a tight 0.25s-0.6s window.
+   - For "caption-emphasis", include captionScaleBoost (1.10 to 1.28), optional captionHighlightColor (hex like "#22FF44", "#FF3B3B", "#FFE600"), and optional emphasisWord.
+   - For "overlay", include concise 2-5 word overlayText (ALL CAPS punchy callout).
+   - Where impactful, attach a matching sfxId from the SFX list (spacing >= 1.5s apart).
+3. Also output emphasisWords mapped by 0-based caption beat index for important words to highlight in the existing caption engine, plus optional endingEffect ("none" | "busted" | "wasted" | "tbc") only if the ending genuinely calls for it.`;
+
+  const parts: Array<
+    { text: string } | { inlineData: { mimeType: string; data: string } }
+  > = [];
+  if (signals.audioPart) parts.push(signals.audioPart);
+  for (const kf of signals.keyframes) {
+    parts.push({ inlineData: kf.inlineData });
+  }
+  parts.push({ text: promptText });
+
+  const schema = {
+    type: Type.OBJECT,
+    properties: {
+      summary: { type: Type.STRING },
+      videoUnderstanding: {
+        type: Type.OBJECT,
+        properties: {
+          summary: { type: Type.STRING },
+          hasFacecam: { type: Type.BOOLEAN },
+          facecamRegion: {
+            type: Type.OBJECT,
+            properties: {
+              x: { type: Type.NUMBER },
+              y: { type: Type.NUMBER },
+              zoom: { type: Type.NUMBER },
+            },
+            required: ["x", "y", "zoom"],
+          },
+          gameplayRegion: {
+            type: Type.OBJECT,
+            properties: {
+              x: { type: Type.NUMBER },
+              y: { type: Type.NUMBER },
+              zoom: { type: Type.NUMBER },
+            },
+            required: ["x", "y", "zoom"],
+          },
+          speakerRegions: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                label: { type: Type.STRING },
+                x: { type: Type.NUMBER },
+                y: { type: Type.NUMBER },
+              },
+              required: ["label", "x", "y"],
+            },
+          },
+          scenes: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                start: { type: Type.NUMBER },
+                end: { type: Type.NUMBER },
+                description: { type: Type.STRING },
+                intensity: { type: Type.STRING },
+              },
+              required: ["start", "end", "description", "intensity"],
+            },
+          },
+          reactions: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                time: { type: Type.NUMBER },
+                emotion: { type: Type.STRING },
+                intensity: { type: Type.NUMBER },
+              },
+              required: ["time", "emotion", "intensity"],
+            },
+          },
+          gameplayEvents: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                time: { type: Type.NUMBER },
+                event: { type: Type.STRING },
+              },
+              required: ["time", "event"],
+            },
+          },
+        },
+        required: ["summary", "hasFacecam", "scenes", "reactions", "gameplayEvents"],
+      },
+      config: {
+        type: Type.OBJECT,
+        properties: {
+          cropMode: { type: Type.STRING },
+          focusX: { type: Type.NUMBER },
+          splitRatio: { type: Type.NUMBER },
+          splitDivider: { type: Type.BOOLEAN },
+          colorGrade: { type: Type.STRING },
+          sharpness: { type: Type.NUMBER },
+          ccBrightness: { type: Type.NUMBER },
+          ccContrast: { type: Type.NUMBER },
+          ccSaturation: { type: Type.NUMBER },
+          beatPulse: { type: Type.BOOLEAN },
+          impactShake: { type: Type.BOOLEAN },
+          impactFlash: { type: Type.BOOLEAN },
+          captionStyle: { type: Type.STRING },
+          captionAnimation: { type: Type.STRING },
+          captionPosition: { type: Type.STRING },
+          captionSize: { type: Type.STRING },
+          captionMode: { type: Type.STRING },
+          onScreenTextStyle: { type: Type.STRING },
+          onScreenTextAnimation: { type: Type.STRING },
+          onScreenTextPosition: { type: Type.STRING },
+          pinnedTag: { type: Type.STRING },
+          endingEffect: { type: Type.STRING },
+          endingEmoji: { type: Type.STRING },
+        },
+        required: [
+          "cropMode",
+          "focusX",
+          "colorGrade",
+          "captionStyle",
+          "captionAnimation",
+          "captionPosition",
+        ],
+      },
+      emphasisWords: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            beatIndex: { type: Type.INTEGER },
+            word: { type: Type.STRING },
+          },
+          required: ["beatIndex", "word"],
+        },
+      },
+      decisions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            type: { type: Type.STRING },
+            startTime: { type: Type.NUMBER },
+            endTime: { type: Type.NUMBER },
+            label: { type: Type.STRING },
+            reason: { type: Type.STRING },
+            signal: { type: Type.STRING },
+            zoomScale: { type: Type.NUMBER },
+            targetX: { type: Type.NUMBER },
+            targetY: { type: Type.NUMBER },
+            targetPane: { type: Type.STRING },
+            cropMode: { type: Type.STRING },
+            splitRatio: { type: Type.NUMBER },
+            transitionType: { type: Type.STRING },
+            captionScaleBoost: { type: Type.NUMBER },
+            captionHighlightColor: { type: Type.STRING },
+            emphasisWord: { type: Type.STRING },
+            overlayText: { type: Type.STRING },
+            sfxId: { type: Type.STRING },
+            flashColor: { type: Type.STRING },
+            impactShake: { type: Type.BOOLEAN },
+          },
+          required: ["type", "startTime", "endTime", "label", "reason"],
+        },
+      },
+    },
+    required: ["summary", "videoUnderstanding", "config", "decisions"],
+  };
+
+  let response;
+  try {
+    response = await generateWithFallback(ai, {
+      task: "editing_decisions",
+      requirements: {
+        requiresVision: signals.keyframes.length > 0,
+        requiresAudioInput: Boolean(signals.audioPart),
+        requiresJson: true,
+      },
+      contents: { parts },
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema: schema,
+      },
+    });
+  } catch (err) {
+    if (signals.audioPart && signals.keyframes.length > 0) {
+      response = await generateWithFallback(ai, {
+        task: "editing_decisions",
+        requirements: {
+          requiresVision: true,
+          requiresAudioInput: false,
+          requiresJson: true,
+        },
+        contents: { parts: [...signals.keyframes.map((k) => ({ inlineData: k.inlineData })), { text: promptText }] },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: schema,
+        },
+      });
+    } else {
+      throw err;
+    }
+  }
+
+  const parsed = JSON.parse((response.text ?? "{}").trim()) as {
+    summary?: string;
+    videoUnderstanding?: {
+      summary?: string;
+      hasFacecam?: boolean;
+      facecamRegion?: SplitRegionConfig;
+      gameplayRegion?: SplitRegionConfig;
+      speakerRegions?: Array<{ label: string; x: number; y: number }>;
+      scenes?: Array<{ start: number; end: number; description: string; intensity: string }>;
+      reactions?: Array<{ time: number; emotion: string; intensity: number }>;
+      gameplayEvents?: Array<{ time: number; event: string }>;
+    };
+    config?: Record<string, unknown>;
+    emphasisWords?: Array<{ beatIndex?: number; word?: string }>;
+    decisions?: Array<Record<string, unknown>>;
+  };
+
+  const rawVu = parsed.videoUnderstanding || {};
+  const clampRegion = (
+    r: Partial<SplitRegionConfig> | undefined,
+    fallback: SplitRegionConfig
+  ): SplitRegionConfig => ({
+    x: Number(clamp(Number(r?.x ?? fallback.x), 0.05, 0.95).toFixed(3)),
+    y: Number(clamp(Number(r?.y ?? fallback.y), 0.05, 0.95).toFixed(3)),
+    zoom: Number(clamp(Number(r?.zoom ?? fallback.zoom), 1.0, 5.0).toFixed(2)),
+  });
+
+  const hasFacecam = Boolean(rawVu.hasFacecam);
+  const facecamRegion = hasFacecam
+    ? clampRegion(rawVu.facecamRegion, { x: 0.18, y: 0.24, zoom: 2.2 })
+    : undefined;
+  const gameplayRegion = clampRegion(rawVu.gameplayRegion, { x: 0.5, y: 0.55, zoom: 1.15 });
+
+  const videoUnderstanding: AiVideoUnderstanding = {
+    summary: String(rawVu.summary || parsed.summary || "").trim(),
+    hasFacecam,
+    facecamRegion,
+    gameplayRegion,
+    speakerRegions: Array.isArray(rawVu.speakerRegions)
+      ? rawVu.speakerRegions.slice(0, 6).map((sr) => ({
+          label: String(sr.label || "Speaker").trim().slice(0, 40),
+          x: Number(clamp(Number(sr.x ?? 0.5), 0.05, 0.95).toFixed(3)),
+          y: Number(clamp(Number(sr.y ?? 0.4), 0.05, 0.95).toFixed(3)),
+        }))
+      : [],
+    scenes: Array.isArray(rawVu.scenes)
+      ? rawVu.scenes.slice(0, 12).map((sc) => {
+          const s = Number(clamp(Number(sc.start) || safeStart, safeStart, safeEnd - 0.2).toFixed(2));
+          const e = Number(clamp(Number(sc.end) || safeEnd, s + 0.2, safeEnd).toFixed(2));
+          const inten =
+            sc.intensity === "high" || sc.intensity === "medium" ? sc.intensity : "low";
+          return {
+            start: s,
+            end: e,
+            description: String(sc.description || "Scene").trim().slice(0, 120),
+            intensity: inten,
+          };
+        })
+      : [],
+    audioPeaks: signals.audioPeaks,
+    reactions: Array.isArray(rawVu.reactions)
+      ? rawVu.reactions.slice(0, 12).map((rx) => ({
+          time: Number(clamp(Number(rx.time) || safeStart, safeStart, safeEnd).toFixed(2)),
+          emotion: String(rx.emotion || "Reaction").trim().slice(0, 40),
+          intensity: Math.round(clamp(Number(rx.intensity) || 7, 1, 10)),
+        }))
+      : [],
+    gameplayEvents: Array.isArray(rawVu.gameplayEvents)
+      ? rawVu.gameplayEvents.slice(0, 12).map((ge) => ({
+          time: Number(clamp(Number(ge.time) || safeStart, safeStart, safeEnd).toFixed(2)),
+          event: String(ge.event || "Event").trim().slice(0, 80),
+        }))
+      : [],
+  };
+
+  // Validate and sanitize editing decisions
+  const validDecisionTypes = new Set<AutoEditEventType>([
+    "scene",
+    "zoom",
+    "punch-in",
+    "crop",
+    "split-screen",
+    "transition",
+    "reaction",
+    "caption-emphasis",
+    "overlay",
+    "unchanged",
+  ]);
+  const validTransitionTypes = new Set<AutoEditTransitionType>([
+    "flash-cut",
+    "whip-zoom",
+    "fade-black",
+    "glitch",
+    "cut",
+  ]);
+  const validSignals = new Set([
+    "audio-peak",
+    "scene-cut",
+    "expression",
+    "gameplay",
+    "speech",
+    "calm",
+  ]);
+
+  const decisions: AiEditDecision[] = (Array.isArray(parsed.decisions) ? parsed.decisions : [])
+    .filter((d) => d && typeof d.type === "string" && validDecisionTypes.has(d.type as AutoEditEventType))
+    .slice(0, 18)
+    .map((d, idx) => {
+      const ds = Number(
+        clamp(Number(d.startTime) || safeStart, safeStart, Math.max(safeStart, safeEnd - 0.15)).toFixed(2)
+      );
+      const de = Number(clamp(Number(d.endTime) || ds + 0.8, ds + 0.15, safeEnd).toFixed(2));
+      const dType = d.type as AutoEditEventType;
+      const dec: AiEditDecision = {
+        id: `aed_${Date.now().toString(36)}_${idx}`,
+        type: dType,
+        startTime: ds,
+        endTime: de,
+        label: String(d.label || dType).trim().slice(0, 64),
+        reason: String(d.reason || "Detected signal beat").trim().slice(0, 140),
+        signal: validSignals.has(String(d.signal || ""))
+          ? (d.signal as AiEditDecision["signal"])
+          : undefined,
+        enabled: true,
+      };
+      if (typeof d.zoomScale === "number") dec.zoomScale = Number(clamp(d.zoomScale, 1.0, 2.2).toFixed(2));
+      if (typeof d.targetX === "number") dec.targetX = Number(clamp(d.targetX, 0.05, 0.95).toFixed(3));
+      if (typeof d.targetY === "number") dec.targetY = Number(clamp(d.targetY, 0.05, 0.95).toFixed(3));
+      if (d.targetPane === "stage" || d.targetPane === "top" || d.targetPane === "bottom") {
+        dec.targetPane = d.targetPane;
+      }
+      if (d.cropMode === "fill" || d.cropMode === "fit" || d.cropMode === "split") {
+        dec.cropMode = d.cropMode;
+      }
+      if (typeof d.splitRatio === "number") {
+        dec.splitRatio = Number(clamp(d.splitRatio, 0.25, 0.75).toFixed(2));
+      }
+      if (
+        typeof d.transitionType === "string" &&
+        validTransitionTypes.has(d.transitionType as AutoEditTransitionType)
+      ) {
+        dec.transitionType = d.transitionType as AutoEditTransitionType;
+      }
+      if (typeof d.captionScaleBoost === "number") {
+        dec.captionScaleBoost = Number(clamp(d.captionScaleBoost, 1.0, 1.35).toFixed(2));
+      }
+      if (typeof d.captionHighlightColor === "string" && /^#[0-9a-fA-F]{6}$/.test(d.captionHighlightColor.trim())) {
+        dec.captionHighlightColor = d.captionHighlightColor.trim();
+      }
+      if (typeof d.emphasisWord === "string" && d.emphasisWord.trim()) {
+        dec.emphasisWord = d.emphasisWord.trim().slice(0, 32);
+      }
+      if (typeof d.overlayText === "string" && d.overlayText.trim()) {
+        dec.overlayText = d.overlayText.trim().slice(0, 60);
+      }
+      if (typeof d.sfxId === "string" && SFX_PATH_BY_ID.has(d.sfxId)) {
+        dec.sfxId = d.sfxId as SfxId;
+      }
+      if (d.flashColor === "auto" || d.flashColor === "green" || d.flashColor === "red") {
+        dec.flashColor = d.flashColor;
+      }
+      if (typeof d.impactShake === "boolean") {
+        dec.impactShake = d.impactShake;
+      }
+      return dec;
+    })
+    .sort((a, b) => a.startTime - b.startTime);
+
+  // Build validated ClipCandidate config patch (reusing existing controls!)
+  const cfg = parsed.config || {};
+  const validCrops = new Set(["fill", "fit", "split"]);
+  const validGrades = new Set([
+    "none",
+    "speed-crisp",
+    "viral-hdr",
+    "crisp-punch",
+    "cinematic",
+    "warm-glow",
+    "cool-neon",
+    "high-contrast",
+  ]);
+  const validCapStyles = new Set([
+    "hormozi",
+    "speed-viral",
+    "reaction-pop",
+    "clean",
+    "neon",
+    "serif",
+    "ae-crimson-halo",
+    "ae-white-halo",
+    "ae-ember-red",
+    "none",
+  ]);
+  const validCapAnims = new Set([
+    "word-pop",
+    "pop",
+    "word-pill",
+    "zoom-slam",
+    "blur-slam",
+    "bounce",
+    "karaoke",
+    "focus-blur",
+    "glow-sweep",
+    "glow",
+    "flip-in",
+    "slide-up",
+    "typewriter",
+    "ae-ember-type",
+    "ae-crimson-split",
+    "ae-word-blur",
+    "ae-glow-drift",
+    "fade-in",
+    "neon-outline",
+    "cinematic-neon",
+    "none",
+  ]);
+  const validCapPos = new Set(["bottom", "middle", "top"]);
+  const validCapSizes = new Set(["sm", "md", "lg"]);
+  const validCapModes = new Set(["phrase", "single-word"]);
+  const validOsStyles = new Set([
+    "white-box",
+    "banner",
+    "bold-white",
+    "lime-box",
+    "minimal",
+    "ae-crimson-halo",
+    "ae-white-halo",
+    "ae-ember-red",
+  ]);
+  const validOsAnims = new Set([
+    "pop",
+    "slide-up",
+    "zoom-slam",
+    "glow",
+    "typewriter",
+    "ae-ember-type",
+    "ae-crimson-split",
+    "ae-word-blur",
+    "ae-glow-drift",
+    "fade-in",
+    "none",
+  ]);
+  const validOsPos = new Set(["top", "upper-middle", "lower-middle"]);
+  const validEndings = new Set(["none", "busted", "wasted", "tbc"]);
+
+  const styleDefaultCrop: "fill" | "split" =
+    style === "streamer-reaction" && hasFacecam
+      ? "split"
+      : style === "gaming-highlights" && hasFacecam
+      ? "split"
+      : "fill";
+  const resolvedCropMode = validCrops.has(String(cfg.cropMode))
+    ? (cfg.cropMode as ClipCandidate["cropMode"])
+    : styleDefaultCrop;
+  const effectiveCropMode: ClipCandidate["cropMode"] =
+    resolvedCropMode === "split" && !hasFacecam && style === "viral-podcast"
+      ? "fill"
+      : resolvedCropMode;
+
+  const updatedCaptions = [...workingCaptions];
+  if (Array.isArray(parsed.emphasisWords) && updatedCaptions.length > 0) {
+    for (const item of parsed.emphasisWords) {
+      if (
+        typeof item?.beatIndex === "number" &&
+        item.beatIndex >= 0 &&
+        item.beatIndex < updatedCaptions.length &&
+        typeof item?.word === "string" &&
+        item.word.trim()
+      ) {
+        updatedCaptions[item.beatIndex] = {
+          ...updatedCaptions[item.beatIndex],
+          emphasisWord: item.word.trim(),
+        };
+      }
+    }
+  }
+  for (const dec of decisions) {
+    if (dec.type === "caption-emphasis" && dec.emphasisWord) {
+      const targetBeat = updatedCaptions.find(
+        (b) => b.end > dec.startTime && b.start < dec.endTime
+      );
+      if (targetBeat) {
+        targetBeat.emphasisWord = dec.emphasisWord;
+      }
+    }
+  }
+
+  // Merge AI overlay decisions into existing OnScreenTextItem[]
+  const overlayItems: OnScreenTextItem[] = [];
+  for (const dec of decisions) {
+    if (dec.type === "overlay" && dec.overlayText) {
+      overlayItems.push({
+        id: `ost_ae_${dec.id}`,
+        text: dec.overlayText,
+        start: dec.startTime,
+        end: Number(Math.min(safeEnd, Math.max(dec.startTime + 1.2, dec.endTime)).toFixed(2)),
+      });
+    }
+  }
+
+  // Build SFX cues from decision SFX picks (ensuring >= 1.4s spacing)
+  const decisionSfxCues: SfxCue[] = [];
+  for (const dec of decisions) {
+    if (!dec.sfxId || !SFX_PATH_BY_ID.has(dec.sfxId)) continue;
+    if (decisionSfxCues.some((prev) => Math.abs(prev.time - dec.startTime) < 1.35)) continue;
+    decisionSfxCues.push({
+      id: `sfx_ae_${dec.id}`,
+      sfxId: dec.sfxId,
+      time: dec.startTime,
+      volume: 0.85,
+      reason: dec.label,
+      flashColor:
+        dec.flashColor === "green" || dec.flashColor === "red"
+          ? dec.flashColor
+          : dec.sfxId === "ding"
+          ? "green"
+          : dec.sfxId === "boom" || dec.sfxId === "bone-crack" || dec.sfxId === "core"
+          ? "red"
+          : "none",
+    });
+  }
+
+  const updatedFields: Partial<ClipCandidate> = {
+    aiEditStyle: style,
+    aiVideoUnderstanding: videoUnderstanding,
+    aiEditDecisions: decisions,
+    cropMode: effectiveCropMode,
+    focusX: Number(
+      clamp(
+        Number(cfg.focusX ?? videoUnderstanding.speakerRegions?.[0]?.x ?? gameplayRegion.x ?? 0.5),
+        0.05,
+        0.95
+      ).toFixed(3)
+    ),
+    splitRatio: Number(
+      clamp(Number(cfg.splitRatio ?? (style === "gaming-highlights" ? 0.34 : 0.42)), 0.25, 0.75).toFixed(2)
+    ),
+    splitDivider:
+      typeof cfg.splitDivider === "boolean"
+        ? cfg.splitDivider
+        : style !== "streamer-reaction",
+    splitTopCrop: facecamRegion || clip.splitTopCrop || { x: 0.5, y: 0.25, zoom: 1 },
+    splitBottomCrop: gameplayRegion || clip.splitBottomCrop || { x: 0.5, y: 0.65, zoom: 1 },
+    colorGrade: validGrades.has(String(cfg.colorGrade))
+      ? (cfg.colorGrade as ClipCandidate["colorGrade"])
+      : style === "streamer-reaction"
+      ? "speed-crisp"
+      : style === "gaming-highlights"
+      ? "crisp-punch"
+      : "viral-hdr",
+    sharpness:
+      typeof cfg.sharpness === "number"
+        ? Math.round(clamp(cfg.sharpness, 0, 100))
+        : style === "viral-podcast"
+        ? 42
+        : 65,
+    ccBrightness:
+      typeof cfg.ccBrightness === "number" ? Math.round(clamp(cfg.ccBrightness, -40, 40)) : 2,
+    ccContrast:
+      typeof cfg.ccContrast === "number"
+        ? Math.round(clamp(cfg.ccContrast, -40, 40))
+        : style === "viral-podcast"
+        ? 8
+        : 10,
+    ccSaturation:
+      typeof cfg.ccSaturation === "number"
+        ? Math.round(clamp(cfg.ccSaturation, -60, 60))
+        : style === "viral-podcast"
+        ? 8
+        : 12,
+    beatPulse: typeof cfg.beatPulse === "boolean" ? cfg.beatPulse : true,
+    impactShake:
+      typeof cfg.impactShake === "boolean"
+        ? cfg.impactShake
+        : style !== "viral-podcast",
+    impactFlash:
+      typeof cfg.impactFlash === "boolean"
+        ? cfg.impactFlash
+        : style !== "viral-podcast",
+    captionStyle: validCapStyles.has(String(cfg.captionStyle))
+      ? (cfg.captionStyle as ClipCandidate["captionStyle"])
+      : style === "streamer-reaction"
+      ? "speed-viral"
+      : style === "gaming-highlights"
+      ? "reaction-pop"
+      : "hormozi",
+    captionAnimation: validCapAnims.has(String(cfg.captionAnimation))
+      ? (cfg.captionAnimation as ClipCandidate["captionAnimation"])
+      : style === "streamer-reaction"
+      ? "blur-slam"
+      : style === "gaming-highlights"
+      ? "zoom-slam"
+      : "word-pop",
+    captionPosition: validCapPos.has(String(cfg.captionPosition))
+      ? (cfg.captionPosition as ClipCandidate["captionPosition"])
+      : effectiveCropMode === "split"
+      ? "middle"
+      : "bottom",
+    captionSize: validCapSizes.has(String(cfg.captionSize))
+      ? (cfg.captionSize as ClipCandidate["captionSize"])
+      : "md",
+    captionMode: validCapModes.has(String(cfg.captionMode))
+      ? (cfg.captionMode as ClipCandidate["captionMode"])
+      : "phrase",
+    captions: updatedCaptions,
+    onScreenTextEnabled: overlayItems.length > 0 ? true : Boolean(clip.onScreenTextEnabled),
+    onScreenTextStyle: validOsStyles.has(String(cfg.onScreenTextStyle))
+      ? (cfg.onScreenTextStyle as ClipCandidate["onScreenTextStyle"])
+      : style === "gaming-highlights"
+      ? "ae-crimson-halo"
+      : "white-box",
+    onScreenTextAnimation: validOsAnims.has(String(cfg.onScreenTextAnimation))
+      ? (cfg.onScreenTextAnimation as ClipCandidate["onScreenTextAnimation"])
+      : style === "gaming-highlights"
+      ? "ae-crimson-split"
+      : "none",
+    onScreenTextPosition: validOsPos.has(String(cfg.onScreenTextPosition))
+      ? (cfg.onScreenTextPosition as ClipCandidate["onScreenTextPosition"])
+      : "top",
+    onScreenTexts: overlayItems.length > 0 ? overlayItems : clip.onScreenTexts || [],
+    pinnedTag:
+      typeof cfg.pinnedTag === "string" && cfg.pinnedTag.trim()
+        ? cfg.pinnedTag.trim().slice(0, 24)
+        : clip.pinnedTag || "",
+    endingEffect: validEndings.has(String(cfg.endingEffect))
+      ? (cfg.endingEffect as ClipCandidate["endingEffect"])
+      : clip.endingEffect || "none",
+    endingEmoji:
+      typeof cfg.endingEmoji === "string" && cfg.endingEmoji.trim()
+        ? cfg.endingEmoji.trim().slice(0, 8)
+        : clip.endingEmoji || "",
+    sfxEnabled: decisionSfxCues.length > 0 ? true : Boolean(clip.sfxEnabled),
+    sfxCues: decisionSfxCues.length > 0 ? decisionSfxCues : clip.sfxCues || [],
+  };
+
+  return {
+    updatedFields,
+    summary: String(parsed.summary || videoUnderstanding.summary || `Applied ${styleMeta.label} AI auto-edit.`).trim(),
+    decisionsCount: decisions.length,
+  };
+}
+
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
   filename: (_req, file, cb) => {
@@ -5856,7 +7347,8 @@ const upload = multer({
 });
 
 async function startServer() {
-  await ensureFfmpegBinary();
+  ensureFfmpegFonts();
+  void ensureFfmpegReady();
   const app = express();
 
   app.set("trust proxy", true);
@@ -6898,6 +8390,15 @@ async function startServer() {
         : project.videoMode || "standard";
     project.videoMode = videoMode;
 
+    const rawAutoEditStyle = req.body?.autoEditStyle;
+    const autoEditStyle: AiEditStyle | undefined =
+      rawAutoEditStyle === "streamer-reaction" ||
+      rawAutoEditStyle === "viral-podcast" ||
+      rawAutoEditStyle === "gaming-highlights"
+        ? rawAutoEditStyle
+        : project.autoEditStyle;
+    project.autoEditStyle = autoEditStyle;
+
     const targetDuration = (
       req.body?.targetDuration === "7-17s" ||
       req.body?.targetDuration === "short" ||
@@ -6921,6 +8422,7 @@ async function startServer() {
 
     const settings = {
       videoMode,
+      autoEditStyle,
       targetDuration,
       minDuration,
       maxDuration,
@@ -7656,6 +9158,7 @@ Rules:
         "ae-glow-drift",
         "fade-in",
         "neon-outline",
+        "cinematic-neon",
         "none",
       ] as const;
       const validPos = ["bottom", "middle", "top"] as const;
@@ -7787,6 +9290,78 @@ Rules:
     }
   });
 
+  app.post("/api/videos/:id/clips/:clipId/auto-edit", async (req, res) => {
+    const project = projects.get(req.params.id);
+    if (!project || !fs.existsSync(project.filePath)) {
+      res.status(404).json({ error: "Project not found." });
+      return;
+    }
+
+    const rawStyle = req.body?.style;
+    const style: AiEditStyle =
+      rawStyle === "viral-podcast" || rawStyle === "gaming-highlights"
+        ? rawStyle
+        : "streamer-reaction";
+
+    const existing = project.clips.find((c) => c.id === req.params.clipId);
+    const payloadClip = (req.body?.clip && typeof req.body.clip === "object"
+      ? req.body.clip
+      : {}) as Partial<ClipCandidate>;
+
+    const baseClip: ClipCandidate = {
+      ...(existing || ({} as ClipCandidate)),
+      ...payloadClip,
+      id: existing?.id || req.params.clipId,
+      title: String(payloadClip.title || existing?.title || "Clip"),
+      hook: String(payloadClip.hook || existing?.hook || ""),
+      viralityScore: existing?.viralityScore ?? payloadClip.viralityScore ?? 85,
+      scoreBreakdown: existing?.scoreBreakdown ??
+        payloadClip.scoreBreakdown ?? { hook: 85, flow: 84, value: 85, trend: 82 },
+      category: existing?.category ?? payloadClip.category ?? "Highlight",
+      startTime: clamp(
+        Number(payloadClip.startTime ?? existing?.startTime ?? 0),
+        0,
+        Math.max(0, project.duration - 1)
+      ),
+      endTime: clamp(
+        Number(payloadClip.endTime ?? existing?.endTime ?? project.duration),
+        1,
+        project.duration
+      ),
+      reason: String(payloadClip.reason || existing?.reason || ""),
+      focusX: clamp(Number(payloadClip.focusX ?? existing?.focusX ?? 0.5), 0, 1),
+      aspectRatio: (payloadClip.aspectRatio || existing?.aspectRatio || "9:16") as ClipCandidate["aspectRatio"],
+      cropMode: (payloadClip.cropMode || existing?.cropMode || "fill") as ClipCandidate["cropMode"],
+      captionStyle: (payloadClip.captionStyle || existing?.captionStyle || "hormozi") as ClipCandidate["captionStyle"],
+      captionPosition: (payloadClip.captionPosition || existing?.captionPosition || "bottom") as ClipCandidate["captionPosition"],
+      captionSize: (payloadClip.captionSize || existing?.captionSize || "md") as ClipCandidate["captionSize"],
+      captions: Array.isArray(payloadClip.captions)
+        ? payloadClip.captions
+        : existing?.captions || [],
+    };
+
+    try {
+      const result = await runAiAutoEditForClip(project, baseClip, style);
+      if (existing) {
+        Object.assign(existing, result.updatedFields);
+        saveProjects();
+      }
+      const updatedClip: ClipCandidate = {
+        ...baseClip,
+        ...result.updatedFields,
+      };
+      res.json({
+        clip: updatedClip,
+        patch: result.updatedFields,
+        summary: result.summary,
+        decisionsCount: result.decisionsCount,
+      });
+    } catch (err) {
+      console.error("AI Auto-Edit error:", err);
+      res.status(500).json({ error: formatGeminiError(err, "Failed to generate AI Auto-Edit timeline.") });
+    }
+  });
+
   interface ExportJobState {
     status: "running" | "done" | "error";
     stage: string;
@@ -7847,6 +9422,7 @@ Rules:
       sfxCues = [],
       quality = "720p",
       captions = [],
+      aiEditDecisions = [],
     } = payload as {
       clipId: string;
       title?: string;
@@ -7923,6 +9499,7 @@ Rules:
         | "ae-cinematic-fade"
         | "ae-drip-glow"
         | "neon-outline"
+        | "cinematic-neon"
         | "none";
       captionMode?: "phrase" | "single-word";
       captionOffset?: number;
@@ -7978,6 +9555,7 @@ Rules:
       sfxCues?: SfxCue[];
       quality?: "720p" | "1080p";
       captions?: CaptionBeat[];
+      aiEditDecisions?: AiEditDecision[];
     };
 
     const safeStart = clamp(Number(startTime) || 0, 0, Math.max(0, project.duration - 0.5));
@@ -8014,8 +9592,16 @@ Rules:
           }
         : undefined;
 
+    const disabledDecisionIds = new Set(
+      Array.isArray(aiEditDecisions)
+        ? aiEditDecisions.filter((d) => d && d.enabled === false).map((d) => d.id)
+        : []
+    );
+
     const hasCaptions =
-      (captionStyle !== "none" || captionAnimation === "neon-outline") &&
+      (captionStyle !== "none" ||
+        captionAnimation === "neon-outline" ||
+        captionAnimation === "cinematic-neon") &&
       Array.isArray(captions) &&
       captions.length > 0;
     const hasOnScreen =
@@ -8032,6 +9618,13 @@ Rules:
     const activeSfxCues =
       sfxEnabled && masterSfxVolume > 0.01 && Array.isArray(sfxCues)
         ? sfxCues
+            .filter((cue) => {
+              if (cue?.id && cue.id.startsWith("sfx_ae_")) {
+                const decId = cue.id.slice("sfx_ae_".length);
+                if (disabledDecisionIds.has(decId)) return false;
+              }
+              return true;
+            })
             .map((cue) => {
               const sfxPath = SFX_PATH_BY_ID.get(String(cue?.sfxId || ""));
               if (!sfxPath || !fs.existsSync(sfxPath)) return null;
@@ -8077,6 +9670,7 @@ Rules:
           endingEmoji,
           pinnedTag,
           watermark: safeWatermark,
+          aiEditDecisions,
         });
         assPath = path.join(EXPORT_DIR, `${exportId}.ass`);
         fs.writeFileSync(assPath, assContent, "utf-8");
@@ -8152,11 +9746,20 @@ Rules:
           : [];
 
       const pulseTimes = computePulseTimestamps(captions, safeStart, safeEnd);
+      const cinematicSmokeBackdrop =
+        captionAnimation === "cinematic-neon" && hasCaptions
+          ? (() => {
+              const cfg = resolveNeonOutlineConfig(neonOutlineConfig, "cinematic-neon");
+              return cfg.cinematicBackdrop ? cfg.backdropIntensity : 0;
+            })()
+          : 0;
       const fxFilters = buildViralFxFilters({
         outW,
         outH,
         fps: project.fps || 30,
         clipDur,
+        clipStart: safeStart,
+        cropMode,
         colorGrade,
         sharpness,
         ccBrightness,
@@ -8169,6 +9772,8 @@ Rules:
         sfxFlashEvents,
         endingEffect,
         pulseTimes,
+        aiEditDecisions,
+        cinematicSmokeBackdrop,
       });
       const fxChain = fxFilters.length > 0 ? `,${fxFilters.join(",")}` : "";
       const subSuffix = escapedAss
@@ -8206,20 +9811,119 @@ Rules:
         : `trim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS`;
       const atrim0 = `atrim=start=${fineSeek.toFixed(3)}:duration=${clipDur.toFixed(3)},asetpts=PTS-STARTPTS`;
 
+      const buildPaneZoomSuffix = (pane: "top" | "bottom", paneW: number, paneH: number): string => {
+        if (!Array.isArray(aiEditDecisions)) return "";
+        const paneDecs = aiEditDecisions
+          .filter(
+            (d) =>
+              d &&
+              d.enabled !== false &&
+              d.targetPane === pane &&
+              (d.type === "zoom" || d.type === "punch-in" || d.type === "reaction" || d.type === "crop") &&
+              typeof d.zoomScale === "number" &&
+              d.zoomScale > 1.01
+          )
+          .map((d) => ({
+            s: Math.max(0, Number(d.startTime) - safeStart),
+            e: Math.min(clipDur, Math.max(0.15, Number(d.endTime) - safeStart)),
+            delta: clamp(Number(d.zoomScale), 1, 2.35) - 1,
+          }))
+          .filter((x) => x.e > x.s);
+        if (paneDecs.length === 0) return "";
+        const zTerms = paneDecs
+          .slice(0, 6)
+          .map(
+            (w) =>
+              `${w.delta.toFixed(3)}*between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})*min(1\\,max(0\\,(it-${w.s.toFixed(2)})/0.12))*min(1\\,max(0\\,(${w.e.toFixed(2)}-it)/0.16))`
+          )
+          .join("+");
+        return `,fps=${targetExportFps},zoompan=z='min(2.35\\,1+${zTerms})':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=${paneW}x${paneH}:fps=${targetExportFps},setpts=PTS-STARTPTS`;
+      };
+
+      // Mid-clip framing mode switch (e.g., split <-> fill facecam punch-in)
+      const altFramingDecision = Array.isArray(aiEditDecisions)
+        ? aiEditDecisions.find(
+            (d) =>
+              d &&
+              d.enabled !== false &&
+              d.endTime > safeStart &&
+              d.startTime < safeEnd &&
+              ((d.cropMode && d.cropMode !== cropMode) ||
+                (d.type === "split-screen" && cropMode !== "split"))
+          )
+        : undefined;
+
       let videoFilterGraph = "";
       let useSimpleVf = false;
       let simpleVfStr = "";
 
-      if (cropMode === "split") {
+      if (altFramingDecision) {
+        const altMode = altFramingDecision.cropMode || "split";
+        const altWindows = aiEditDecisions
+          .filter(
+            (d) =>
+              d &&
+              d.enabled !== false &&
+              d.endTime > safeStart &&
+              d.startTime < safeEnd &&
+              ((d.cropMode && d.cropMode === altMode) ||
+                (altMode === "split" && d.type === "split-screen"))
+          )
+          .map((d) => {
+            const s = Math.max(0, Number(d.startTime) - safeStart);
+            const e = Math.min(clipDur, Math.max(s + 0.1, Number(d.endTime) - safeStart));
+            return `between(t\\,${s.toFixed(2)}\\,${e.toFixed(2)})`;
+          });
+        const altEnableExpr = altWindows.slice(0, 6).join("+") || "0";
+
+        let mainFramingChain = "";
+        if (cropMode === "split") {
+          const topH = even(clamp(outH * safeSplitRatio, 120, outH - 120));
+          const botH = outH - topH;
+          const topCropFilter = computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop);
+          const botCropFilter = computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop);
+          const dividerFilter =
+            splitDivider !== false ? `,drawbox=x=0:y=${Math.max(0, topH - 3)}:w=${outW}:h=6:color=0x090D11@0.92:t=fill` : "";
+          mainFramingChain = `[main_raw]split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}[vmain]`;
+        } else if (cropMode === "fit") {
+          const { bgFilter, fgScale } = computeFitOverlayFilter(project.width, project.height, outW, outH);
+          mainFramingChain = `[main_raw]split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vmain]`;
+        } else {
+          const cropFilter = computeFillCropFilter(project.width, project.height, outW, outH, focusX);
+          mainFramingChain = `[main_raw]${cropFilter}[vmain]`;
+        }
+
+        let altFramingChain = "";
+        if (altMode === "split") {
+          const altRatio = clamp(Number(altFramingDecision.splitRatio ?? safeSplitRatio), 0.25, 0.75);
+          const topH = even(clamp(outH * altRatio, 120, outH - 120));
+          const botH = outH - topH;
+          const topCropFilter = computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop);
+          const botCropFilter = computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop);
+          const dividerFilter =
+            splitDivider !== false ? `,drawbox=x=0:y=${Math.max(0, topH - 3)}:w=${outW}:h=6:color=0x090D11@0.92:t=fill` : "";
+          altFramingChain = `[alt_raw]split=2[atop_src][abot_src];[atop_src]${topCropFilter}[atop];[abot_src]${botCropFilter}[abot];[atop][abot]vstack=inputs=2${dividerFilter}[valt]`;
+        } else if (altMode === "fit") {
+          const { bgFilter, fgScale } = computeFitOverlayFilter(project.width, project.height, outW, outH);
+          altFramingChain = `[alt_raw]split=2[abg_src][afg_src];[abg_src]${bgFilter}[abg];[afg_src]${fgScale}[afg];[abg][afg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[valt]`;
+        } else {
+          const altFocusX = clamp(Number(altFramingDecision.targetX ?? focusX), 0, 1);
+          const altCropFilter = computeFillCropFilter(project.width, project.height, outW, outH, altFocusX);
+          altFramingChain = `[alt_raw]${altCropFilter}[valt]`;
+        }
+
+        const compositeChain = `[0:v]${trim0},split=2[main_raw][alt_raw];${mainFramingChain};${altFramingChain};[vmain][valt]overlay=0:0:enable='${altEnableExpr}'${fxChain}`;
+        if (wmPath) {
+          videoFilterGraph = applyWatermarkAndSubs(`${compositeChain}[vbase]`, "vbase");
+        } else {
+          videoFilterGraph = `${compositeChain}${subSuffix}[vout]`;
+        }
+      } else if (cropMode === "split") {
         const topH = even(clamp(outH * safeSplitRatio, 120, outH - 120));
         const botH = outH - topH;
-        const topCropFilter = computeRegionCropFilter(
-          project.width,
-          project.height,
-          outW,
-          topH,
-          splitTopCrop
-        );
+        const topCropFilter =
+          computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop) +
+          buildPaneZoomSuffix("top", outW, topH);
         const dividerFilter =
           splitDivider !== false
             ? `,drawbox=x=0:y=${Math.max(0, topH - 3)}:w=${outW}:h=6:color=0x090D11@0.92:t=fill`
@@ -8227,13 +9931,14 @@ Rules:
 
         if (hasSecondaryInput && secondaryProj) {
           const splitFps = targetExportFps;
-          const botCropFilter = computeRegionCropFilter(
-            secondaryProj.width,
-            secondaryProj.height,
-            outW,
-            botH,
-            splitBottomCrop
-          );
+          const botCropFilter =
+            computeRegionCropFilter(
+              secondaryProj.width,
+              secondaryProj.height,
+              outW,
+              botH,
+              splitBottomCrop
+            ) + buildPaneZoomSuffix("bottom", outW, botH);
           if (wmPath) {
             videoFilterGraph = applyWatermarkAndSubs(
               `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
@@ -8243,13 +9948,9 @@ Rules:
             videoFilterGraph = `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
           }
         } else {
-          const botCropFilter = computeRegionCropFilter(
-            project.width,
-            project.height,
-            outW,
-            botH,
-            splitBottomCrop
-          );
+          const botCropFilter =
+            computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop) +
+            buildPaneZoomSuffix("bottom", outW, botH);
           if (wmPath) {
             videoFilterGraph = applyWatermarkAndSubs(
               `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
