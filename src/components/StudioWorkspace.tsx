@@ -28,7 +28,9 @@ import {
 } from 'lucide-react';
 import {
   AiEditStyle,
+  AiExecutionMode,
   AiModelOption,
+  AiProviderStatus,
   AiRewriteOption,
   AiRewriteTone,
   AspectRatio,
@@ -81,8 +83,10 @@ import {
   SubtitleUploadTimingMode,
 } from '../utils/format';
 import { ClipPlayer } from './ClipPlayer';
+import { CinematicGlowControls } from './CinematicGlowControls';
 import { AutoEditTimeline } from './AutoEditTimeline';
 import { AreaCropModal } from './AreaCropModal';
+import { getDefaultCinematicGlowConfig } from '../lib/cinematicGlow';
 import { apiUrl } from '../lib/api';
 import { downloadExportFile } from '../lib/download';
 import { describePresetSettings } from '../lib/presets';
@@ -151,6 +155,11 @@ interface StudioWorkspaceProps {
   aiModels?: AiModelOption[];
   aiModel?: string;
   onAiModelChange?: (modelId: string) => void;
+  aiMode?: AiExecutionMode;
+  onAiModeChange?: (mode: AiExecutionMode) => void;
+  onProbeModels?: () => void;
+  probingModels?: boolean;
+  aiProviderStatus?: AiProviderStatus;
 }
 
 function resizeWatermarkImageToPng(file: File): Promise<string> {
@@ -232,6 +241,11 @@ export function StudioWorkspace({
   aiModels = [],
   aiModel = 'auto',
   onAiModelChange,
+  aiMode = 'normal',
+  onAiModeChange,
+  onProbeModels,
+  probingModels = false,
+  aiProviderStatus,
 }: StudioWorkspaceProps) {
   const videoMode: VideoMode = project.videoMode === 'streamer' ? 'streamer' : 'standard';
   const [sortBy, setSortBy] = useState<'score' | 'time'>('score');
@@ -778,11 +792,22 @@ export function StudioWorkspace({
     { id: 'flip-in', label: 'Snap Rise' },
     { id: 'neon-outline', label: 'Neon Outline Kinetic Typography' },
     { id: 'cinematic-neon', label: 'Cinematic Neon Dual-Line' },
+    { id: 'cinematic-glow', label: 'Cinematic Glow Text Animation' },
     { id: 'none', label: 'Static (Off)' },
   ];
 
   const selectCaptionAnimation = (animId: CaptionAnimation) => {
-    if (animId === 'cinematic-neon') {
+    if (animId === 'cinematic-glow') {
+      const keepExisting = activeClip.captionAnimation === 'cinematic-glow';
+      onUpdateClip(activeClip.id, {
+        captionAnimation: 'cinematic-glow',
+        captionPosition: keepExisting ? activeClip.captionPosition : 'middle',
+        captionMode: 'phrase',
+        cinematicGlowConfig: keepExisting
+          ? activeClip.cinematicGlowConfig || getDefaultCinematicGlowConfig('emerald-cinematic')
+          : activeClip.cinematicGlowConfig || getDefaultCinematicGlowConfig('emerald-cinematic'),
+      });
+    } else if (animId === 'cinematic-neon') {
       const keepExisting = activeClip.captionAnimation === 'cinematic-neon';
       onUpdateClip(activeClip.id, {
         captionAnimation: 'cinematic-neon',
@@ -1347,34 +1372,113 @@ export function StudioWorkspace({
         </div>
 
         <div className="p-3 border-t border-zinc-200 shrink-0 bg-zinc-50 space-y-2">
-          {onAiModelChange && (
-            <div className="flex items-center gap-2">
-              <label
-                htmlFor="studio-ai-model"
-                className="text-[11px] font-medium text-zinc-500 whitespace-nowrap shrink-0"
-              >
-                AI Model
-              </label>
-              <select
-                id="studio-ai-model"
-                value={aiModel}
-                onChange={(e) => onAiModelChange(e.target.value)}
-                className="flex-1 min-w-0 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-800 focus:outline-none focus:border-zinc-950 cursor-pointer truncate"
-              >
-                <option value="auto">Auto (Best)</option>
-                {aiModels
-                  .filter((m) => m.id !== 'auto')
-                  .map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                {aiModel !== 'auto' && !aiModels.some((m) => m.id === aiModel) && (
-                  <option value={aiModel}>{aiModel}</option>
+          {onAiModeChange && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between text-[10px] font-medium text-zinc-500">
+                <span>AI Mode</span>
+                {aiMode !== 'offline' && onProbeModels && (
+                  <button
+                    type="button"
+                    disabled={probingModels}
+                    onClick={onProbeModels}
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-zinc-700 hover:text-zinc-950 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`w-2.5 h-2.5 ${probingModels ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{probingModels ? 'Checking...' : 'Check Limits'}</span>
+                  </button>
                 )}
-              </select>
+              </div>
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: 'normal', label: 'Normal' },
+                    { id: 'pro', label: 'Pro' },
+                    { id: 'resilient', label: 'Hybrid' },
+                    { id: 'offline', label: 'Offline' },
+                  ] as Array<{ id: AiExecutionMode; label: string }>
+                ).map((mOpt) => {
+                  const active = aiMode === mOpt.id;
+                  return (
+                    <button
+                      key={mOpt.id}
+                      type="button"
+                      onClick={() => onAiModeChange(mOpt.id)}
+                      className={`py-1 px-1.5 rounded text-[11px] font-semibold transition-colors cursor-pointer border ${
+                        active
+                          ? 'bg-zinc-950 border-zinc-950 text-white'
+                          : 'bg-white border-zinc-200 text-zinc-700 hover:border-zinc-400'
+                      }`}
+                    >
+                      {mOpt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
+
+          {aiMode === 'offline' ? (
+            <p className="text-[10px] text-zinc-600 bg-white border border-zinc-200 rounded-md px-2 py-1.5 leading-snug">
+              Offline editing active — zero AI models called.
+            </p>
+          ) : (
+            onAiModelChange && (
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="studio-ai-model"
+                    className="text-[11px] font-medium text-zinc-500 whitespace-nowrap shrink-0"
+                  >
+                    AI Model
+                  </label>
+                  <select
+                    id="studio-ai-model"
+                    value={aiModel}
+                    onChange={(e) => onAiModelChange(e.target.value)}
+                    className="flex-1 min-w-0 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-800 focus:outline-none focus:border-zinc-950 cursor-pointer truncate"
+                  >
+                    <option value="auto">
+                      {aiMode === 'pro'
+                        ? 'Auto (Pro Best)'
+                        : aiMode === 'resilient'
+                          ? 'Auto (Hybrid Safe)'
+                          : 'Auto (Normal Healthy)'}
+                    </option>
+                    {aiModels
+                      .filter((m) => m.id !== 'auto')
+                      .map((m) => {
+                        const tag =
+                          m.status === 'limit_hit'
+                            ? ' [Limit]'
+                            : m.status === 'overloaded'
+                              ? ' [Busy]'
+                              : m.status === 'available'
+                                ? ' [OK]'
+                                : '';
+                        return (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                            {tag}
+                          </option>
+                        );
+                      })}
+                    {aiModel !== 'auto' && !aiModels.some((m) => m.id === aiModel) && (
+                      <option value={aiModel}>{aiModel}</option>
+                    )}
+                  </select>
+                </div>
+                {aiModel === 'auto' && aiProviderStatus?.activeBestModel && (
+                  <p className="text-[10px] font-mono text-zinc-500 truncate">
+                    Active: {aiModels.find((m) => m.id === aiProviderStatus.activeBestModel)?.label || aiProviderStatus.activeBestModel}
+                  </p>
+                )}
+              </div>
+            )
+          )}
+
           <button
             type="button"
             disabled={reanalyzing}
@@ -1382,7 +1486,15 @@ export function StudioWorkspace({
             className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${reanalyzing ? 'animate-spin' : ''}`} aria-hidden="true" />
-            <span>{reanalyzing ? 'Re-analyzing Video...' : 'Re-run AI Clip Detection'}</span>
+            <span>
+              {reanalyzing
+                ? aiMode === 'offline'
+                  ? 'Segmenting Locally...'
+                  : 'Re-analyzing Video...'
+                : aiMode === 'offline'
+                  ? 'Create Offline Segments'
+                  : 'Re-run AI Clip Detection'}
+            </span>
           </button>
         </div>
       </aside>
@@ -2877,6 +2989,25 @@ export function StudioWorkspace({
 
           {inspectorTab === 'ai' && (
             <div className="space-y-5">
+              {aiMode === 'offline' && (
+                <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[11px] text-zinc-700 space-y-1.5">
+                  <p className="leading-snug">
+                    <span className="font-semibold text-zinc-950">Offline Mode Active:</span>{' '}
+                    Auto-Edit styles, Smart Trim, Hook Rewriter, Captions, On-Screen Text, and
+                    Auto SFX run locally without AI APIs. Custom prompt editing requires Normal or
+                    Pro mode.
+                  </p>
+                  {onAiModeChange && (
+                    <button
+                      type="button"
+                      onClick={() => onAiModeChange('normal')}
+                      className="px-2 py-1 rounded border border-zinc-300 bg-white hover:bg-zinc-100 text-[10px] font-semibold text-zinc-900 cursor-pointer"
+                    >
+                      Switch to Normal Mode
+                    </button>
+                  )}
+                </div>
+              )}
               {/* AI Auto Edit Studio */}
               {onAutoEditClip && (
                 <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 space-y-3">
@@ -3655,7 +3786,9 @@ export function StudioWorkspace({
                           type="button"
                           onClick={() => selectCaptionAnimation(anim.id)}
                           className={`py-2 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
-                            anim.id === 'neon-outline' || anim.id === 'cinematic-neon'
+                            anim.id === 'neon-outline' ||
+                            anim.id === 'cinematic-neon' ||
+                            anim.id === 'cinematic-glow'
                               ? 'col-span-2 sm:col-span-3'
                               : ''
                           } ${
@@ -3670,6 +3803,13 @@ export function StudioWorkspace({
                     })}
                   </div>
                   {renderNeonOutlineControls()}
+                  {activeClip.captionAnimation === 'cinematic-glow' && (
+                    <CinematicGlowControls
+                      clip={activeClip}
+                      currentTime={currentTime}
+                      onUpdateClip={(patch) => onUpdateClip(activeClip.id, patch)}
+                    />
+                  )}
                 </div>
               )}
 
@@ -4441,7 +4581,9 @@ export function StudioWorkspace({
                             type="button"
                             onClick={() => selectCaptionAnimation(anim.id)}
                             className={`py-1.5 px-2 rounded-lg text-xs font-medium text-center transition-colors cursor-pointer whitespace-nowrap border ${
-                              anim.id === 'neon-outline' || anim.id === 'cinematic-neon'
+                              anim.id === 'neon-outline' ||
+                              anim.id === 'cinematic-neon' ||
+                              anim.id === 'cinematic-glow'
                                 ? 'col-span-2 sm:col-span-3'
                                 : ''
                             } ${
@@ -4457,6 +4599,13 @@ export function StudioWorkspace({
                     </div>
                   </div>
                   {renderNeonOutlineControls()}
+                  {activeClip.captionAnimation === 'cinematic-glow' && (
+                    <CinematicGlowControls
+                      clip={activeClip}
+                      currentTime={currentTime}
+                      onUpdateClip={(patch) => onUpdateClip(activeClip.id, patch)}
+                    />
+                  )}
 
                   <div className="grid grid-cols-2 gap-2">
                     {(
@@ -4764,16 +4913,25 @@ export function StudioWorkspace({
                           className="w-full bg-white border border-zinc-200 rounded px-2 py-1 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950"
                         />
                         {(activeClip.captionAnimation === 'neon-outline' ||
-                          activeClip.captionAnimation === 'cinematic-neon') &&
+                          activeClip.captionAnimation === 'cinematic-neon' ||
+                          activeClip.captionAnimation === 'cinematic-glow') &&
                           (() => {
                           const split = splitBeatIntoTwoLines(beat);
-                          const isCinematicLineEdit = activeClip.captionAnimation === 'cinematic-neon';
+                          const isCinematicLineEdit =
+                            activeClip.captionAnimation === 'cinematic-neon' ||
+                            activeClip.captionAnimation === 'cinematic-glow';
                           return (
                             <div className="grid grid-cols-2 gap-1.5 pt-0.5">
                               <input
                                 type="text"
                                 value={beat.line1 ?? split.line1}
-                                placeholder={isCinematicLineEdit ? 'Line 1 (White)' : 'Line 1 (Solid)'}
+                                placeholder={
+                                  activeClip.captionAnimation === 'cinematic-glow'
+                                    ? 'Line 1 (Primary)'
+                                    : isCinematicLineEdit
+                                    ? 'Line 1 (White)'
+                                    : 'Line 1 (Solid)'
+                                }
                                 aria-label={`Caption beat ${idx + 1} line 1`}
                                 onChange={(e) => {
                                   const nextL1 = e.target.value;
@@ -4791,7 +4949,13 @@ export function StudioWorkspace({
                               <input
                                 type="text"
                                 value={beat.line2 ?? split.line2}
-                                placeholder={isCinematicLineEdit ? 'Line 2 (Neon Green)' : 'Line 2 (Outline)'}
+                                placeholder={
+                                  activeClip.captionAnimation === 'cinematic-glow'
+                                    ? 'Line 2 (Glow Accent)'
+                                    : isCinematicLineEdit
+                                    ? 'Line 2 (Neon Green)'
+                                    : 'Line 2 (Outline)'
+                                }
                                 aria-label={`Caption beat ${idx + 1} line 2`}
                                 onChange={(e) => {
                                   const nextL2 = e.target.value;

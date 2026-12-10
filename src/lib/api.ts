@@ -5,6 +5,7 @@ export const API_BASE_URL = rawBase.replace(/\/+$/, '');
 let inMemoryAuthToken: string | null = null;
 let inMemoryMediaToken: string | null = null;
 let inMemoryAiModel: string | null = null;
+let inMemoryAiMode: string | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryAuthToken = token && token.trim() ? token.trim() : null;
@@ -18,6 +19,10 @@ export function setSelectedAiModelHeader(model: string | null): void {
   inMemoryAiModel = model && model.trim() ? model.trim() : null;
 }
 
+export function setSelectedAiModeHeader(mode: string | null): void {
+  inMemoryAiMode = mode && mode.trim() ? mode.trim() : null;
+}
+
 export function getAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     'X-Requested-With': 'XMLHttpRequest',
@@ -27,6 +32,9 @@ export function getAuthHeaders(): Record<string, string> {
   }
   if (inMemoryAiModel && inMemoryAiModel !== 'auto') {
     headers['X-AI-Model'] = inMemoryAiModel;
+  }
+  if (inMemoryAiMode) {
+    headers['X-AI-Mode'] = inMemoryAiMode;
   }
   return headers;
 }

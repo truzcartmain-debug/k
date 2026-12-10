@@ -6,12 +6,13 @@ import {
   FolderOpen,
   LogIn,
   LogOut,
+  Mic,
   Scissors,
   Upload,
 } from 'lucide-react';
 import { AuthUser } from '../types';
 
-export type WorkspaceTab = 'library' | 'studio' | 'transcript' | 'exports';
+export type WorkspaceTab = 'library' | 'studio' | 'podcast' | 'transcript' | 'exports';
 
 interface TopBarProps {
   activeTab: WorkspaceTab;
@@ -64,6 +65,12 @@ export function TopBar({
       shortLabel: clipCount > 0 ? `Studio (${clipCount})` : 'Studio',
       icon: Scissors,
       disabled: !hasActiveProject,
+    },
+    {
+      id: 'podcast',
+      label: 'Podcast Studio',
+      shortLabel: 'Podcast',
+      icon: Mic,
     },
     {
       id: 'transcript',
@@ -191,7 +198,7 @@ export function TopBar({
       {/* Mobile Bottom Thumb Navigation Bar */}
       <nav
         aria-label="Mobile Workspace Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-zinc-200 grid grid-cols-4 items-center px-1"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-zinc-200 grid grid-cols-5 items-center px-1"
       >
         {navItems.map((item) => {
           const Icon = item.icon;

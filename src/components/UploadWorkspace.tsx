@@ -11,8 +11,14 @@ import {
   SlidersHorizontal,
   Mic,
   Tv,
+  RefreshCw,
+  Crown,
+  Cpu,
+  HardDrive,
+  ShieldCheck,
 } from 'lucide-react';
 import {
+  AiExecutionMode,
   AiModelOption,
   AiProviderStatus,
   AnalysisSettings,
@@ -53,6 +59,10 @@ interface UploadWorkspaceProps {
   aiModels?: AiModelOption[];
   aiModel?: string;
   onAiModelChange?: (modelId: string) => void;
+  aiMode?: AiExecutionMode;
+  onAiModeChange?: (mode: AiExecutionMode) => void;
+  onProbeModels?: () => void;
+  probingModels?: boolean;
   aiProviderStatus?: AiProviderStatus;
 }
 
@@ -81,6 +91,10 @@ export function UploadWorkspace({
   aiModels = [],
   aiModel = 'auto',
   onAiModelChange,
+  aiMode = 'normal',
+  onAiModeChange,
+  onProbeModels,
+  probingModels = false,
   aiProviderStatus,
 }: UploadWorkspaceProps) {
   const [isDragging, setIsDragging] = useState(false);
@@ -134,19 +148,45 @@ export function UploadWorkspace({
       {errorMessage && (
         <div
           role="alert"
-          className="flex items-start justify-between gap-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
         >
           <div className="flex items-start gap-3">
             <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" aria-hidden="true" />
             <span>{errorMessage}</span>
           </div>
-          <button
-            type="button"
-            onClick={onDismissError}
-            className="text-xs font-medium text-red-700 hover:text-red-950 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {onAiModeChange && aiMode !== 'resilient' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onAiModeChange('resilient');
+                  onDismissError();
+                }}
+                className="px-2.5 py-1 rounded-md bg-zinc-950 hover:bg-zinc-800 text-xs font-semibold text-white whitespace-nowrap cursor-pointer"
+              >
+                Use Smart Hybrid Mode
+              </button>
+            )}
+            {onAiModeChange && aiMode !== 'offline' && (
+              <button
+                type="button"
+                onClick={() => {
+                  onAiModeChange('offline');
+                  onDismissError();
+                }}
+                className="px-2.5 py-1 rounded-md border border-red-300 bg-white hover:bg-red-100 text-xs font-semibold text-red-800 whitespace-nowrap cursor-pointer"
+              >
+                Offline Mode (No AI)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDismissError}
+              className="text-xs font-medium text-red-700 hover:text-red-950 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -638,56 +678,242 @@ export function UploadWorkspace({
               />
             </div>
 
-            {/* AI Model Selection */}
-            {onAiModelChange && (
-              <div className="space-y-1.5">
+            {/* AI Execution Mode & Model Selection */}
+            {(onAiModeChange || onAiModelChange) && (
+              <div className="space-y-2.5 pt-1">
                 <div className="flex items-center justify-between text-xs">
-                  <label htmlFor="ai-model-select" className="font-medium text-zinc-700">
-                    AI Model
-                  </label>
-                  {aiProviderStatus && (
-                    <span className="text-[11px] font-mono text-zinc-500">
-                      {aiProviderStatus.hasGeminiKey ||
-                      aiProviderStatus.hasOpenAiKey ||
-                      aiProviderStatus.hasGroqKey
-                        ? `${[
-                            aiProviderStatus.hasGeminiKey ? 'Gemini' : null,
-                            aiProviderStatus.hasOpenAiKey ? 'OpenAI' : null,
-                            aiProviderStatus.hasGroqKey ? 'Groq' : null,
-                          ]
-                            .filter(Boolean)
-                            .join(' + ')} Ready`
-                        : 'No Key Configured'}
+                  <span className="font-medium text-zinc-700">AI &amp; Editing Mode</span>
+                  {aiMode === 'offline' ? (
+                    <span className="text-[11px] font-mono text-zinc-600">
+                      Offline · Zero AI Calls
                     </span>
+                  ) : (
+                    aiProviderStatus && (
+                      <span className="text-[11px] font-mono text-zinc-500">
+                        {aiProviderStatus.hasGeminiKey ||
+                        aiProviderStatus.hasOpenAiKey ||
+                        aiProviderStatus.hasGroqKey
+                          ? `${[
+                              aiProviderStatus.hasGeminiKey ? 'Gemini' : null,
+                              aiProviderStatus.hasOpenAiKey ? 'OpenAI' : null,
+                              aiProviderStatus.hasGroqKey ? 'Groq' : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' + ')} Ready`
+                          : 'No Key Configured'}
+                      </span>
+                    )
                   )}
                 </div>
-                <select
-                  id="ai-model-select"
-                  value={aiModels.some((m) => m.id === aiModel) ? aiModel : 'auto'}
-                  onChange={(e) => onAiModelChange(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
-                >
-                  <option value="auto">Auto (Best Per-Task AI)</option>
-                  {(['gemini', 'openai', 'groq'] as const).map((providerKey) => {
-                    const providerModels = aiModels.filter((m) => m.provider === providerKey);
-                    if (providerModels.length === 0) return null;
-                    const groupLabel =
-                      providerKey === 'gemini'
-                        ? 'Gemini API'
-                        : providerKey === 'openai'
-                          ? 'OpenAI'
-                          : 'Groq';
-                    return (
-                      <optgroup key={providerKey} label={groupLabel}>
-                        {providerModels.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.label}
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
-                </select>
+
+                {onAiModeChange && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    {(
+                      [
+                        {
+                          id: 'normal',
+                          title: 'Normal',
+                          desc: 'Auto healthy non-limited model',
+                          icon: Cpu,
+                        },
+                        {
+                          id: 'pro',
+                          title: 'Pro Mode',
+                          desc: 'Flagship models & deep frames',
+                          icon: Crown,
+                        },
+                        {
+                          id: 'resilient',
+                          title: 'Smart Hybrid',
+                          desc: 'AI + auto local spike fallback',
+                          icon: ShieldCheck,
+                        },
+                        {
+                          id: 'offline',
+                          title: 'Offline',
+                          desc: 'Local edit without AI models',
+                          icon: HardDrive,
+                        },
+                      ] as Array<{
+                        id: AiExecutionMode;
+                        title: string;
+                        desc: string;
+                        icon: typeof Cpu;
+                      }>
+                    ).map((opt) => {
+                      const active = aiMode === opt.id;
+                      const ModeIcon = opt.icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onAiModeChange(opt.id)}
+                          className={`text-left rounded-lg border p-2 transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-zinc-950 border-zinc-950 text-white'
+                              : 'bg-zinc-50/70 border-zinc-200 text-zinc-900 hover:border-zinc-400 hover:bg-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <ModeIcon
+                              className={`w-3.5 h-3.5 shrink-0 ${
+                                active ? 'text-white' : 'text-zinc-700'
+                              }`}
+                              aria-hidden="true"
+                            />
+                            <span className="text-[11px] font-semibold leading-none">
+                              {opt.title}
+                            </span>
+                          </div>
+                          <p
+                            className={`text-[10px] mt-1 leading-tight ${
+                              active ? 'text-zinc-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {opt.desc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {aiMode === 'offline' ? (
+                  <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-[11px] text-zinc-700 leading-relaxed">
+                    <span className="font-semibold text-zinc-950">Offline Editing Active:</span>{' '}
+                    No AI API models will be called. Videos are segmented locally via FFmpeg
+                    speech intervals, and you can trim, reframe, add captions/hook text/SFX, and
+                    export MP4s completely offline.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {aiMode === 'resilient' && (
+                      <div className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 text-[11px] text-zinc-700 leading-snug">
+                        <span className="font-semibold text-zinc-950">Smart Hybrid Active:</span>{' '}
+                        Tries healthy AI across Gemini/OpenAI/Groq first and automatically falls
+                        back to local speech processing if AI providers hit a demand spike.
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5">
+                      <div className="min-w-0 text-[11px]">
+                        <span className="text-zinc-500">
+                          {aiMode === 'pro'
+                            ? 'Pro target: '
+                            : aiMode === 'resilient'
+                              ? 'Hybrid target: '
+                              : 'Best non-limited: '}
+                        </span>
+                        <span className="font-mono font-semibold text-zinc-950 truncate">
+                          {aiModel !== 'auto'
+                            ? aiModels.find((m) => m.id === aiModel)?.label || aiModel
+                            : aiProviderStatus?.activeBestModel
+                              ? aiModels.find((m) => m.id === aiProviderStatus.activeBestModel)
+                                  ?.label || aiProviderStatus.activeBestModel
+                              : 'Auto-selecting healthy model'}
+                        </span>
+                      </div>
+                      {onProbeModels && (
+                        <button
+                          type="button"
+                          disabled={probingModels}
+                          onClick={onProbeModels}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-zinc-200 bg-white hover:bg-zinc-100 text-[10px] font-semibold text-zinc-800 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${probingModels ? 'animate-spin' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>{probingModels ? 'Checking...' : 'Check Limits'}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {aiModels.filter((m) => m.id !== 'auto').length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {aiModels
+                          .filter((m) => m.id !== 'auto')
+                          .slice(0, 6)
+                          .map((m) => {
+                            const status = m.status || 'untested';
+                            const statusBadgeClass =
+                              status === 'available'
+                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                                : status === 'limit_hit'
+                                  ? 'border-red-200 bg-red-50 text-red-700'
+                                  : status === 'overloaded'
+                                    ? 'border-amber-200 bg-amber-50 text-amber-800'
+                                    : 'border-zinc-200 bg-white text-zinc-600';
+                            const statusText =
+                              status === 'available'
+                                ? 'OK'
+                                : status === 'limit_hit'
+                                  ? `Limit${m.cooldownRemainingSec ? ` ${m.cooldownRemainingSec}s` : ''}`
+                                  : status === 'overloaded'
+                                    ? `Busy${m.cooldownRemainingSec ? ` ${m.cooldownRemainingSec}s` : ''}`
+                                    : 'Ready';
+                            return (
+                              <span
+                                key={m.id}
+                                title={m.description}
+                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-mono ${statusBadgeClass}`}
+                              >
+                                <span className="truncate max-w-[110px]">{m.label}</span>
+                                <span className="font-semibold">· {statusText}</span>
+                              </span>
+                            );
+                          })}
+                      </div>
+                    )}
+
+                    {onAiModelChange && (
+                      <select
+                        id="ai-model-select"
+                        aria-label="AI Model"
+                        value={aiModels.some((m) => m.id === aiModel) ? aiModel : 'auto'}
+                        onChange={(e) => onAiModelChange(e.target.value)}
+                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs text-zinc-950 focus:outline-none focus:border-zinc-950 focus:bg-white cursor-pointer"
+                      >
+                        <option value="auto">
+                          {aiMode === 'pro'
+                            ? 'Auto (Pro — Best Flagship Models First)'
+                            : aiMode === 'resilient'
+                              ? 'Auto (Smart Hybrid — Cross-Provider + Spike Shield)'
+                              : 'Auto (Normal — Best Available Non-Limited Model)'}
+                        </option>
+                        {(['gemini', 'openai', 'groq'] as const).map((providerKey) => {
+                          const providerModels = aiModels.filter((m) => m.provider === providerKey);
+                          if (providerModels.length === 0) return null;
+                          const groupLabel =
+                            providerKey === 'gemini'
+                              ? 'Gemini API'
+                              : providerKey === 'openai'
+                                ? 'OpenAI'
+                                : 'Groq';
+                          return (
+                            <optgroup key={providerKey} label={groupLabel}>
+                              {providerModels.map((m) => {
+                                const suffix =
+                                  m.status === 'limit_hit'
+                                    ? ' [Limit Hit]'
+                                    : m.status === 'overloaded'
+                                      ? ' [Busy]'
+                                      : m.status === 'available'
+                                        ? ' [Available]'
+                                        : '';
+                                return (
+                                  <option key={m.id} value={m.id}>
+                                    {m.label}
+                                    {suffix}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          );
+                        })}
+                      </select>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -725,10 +951,14 @@ export function UploadWorkspace({
               <label className="flex items-center justify-between gap-3 px-3 py-2.5 cursor-pointer">
                 <div>
                   <span className="block text-xs font-medium text-zinc-900">
-                    Auto-detect viral clips with AI
+                    {aiMode === 'offline'
+                      ? 'Auto-segment clips locally (Offline)'
+                      : 'Auto-detect viral clips with AI'}
                   </span>
                   <span className="block text-[11px] text-zinc-500">
-                    Turn off for instant upload &amp; manual clipping
+                    {aiMode === 'offline'
+                      ? 'Splits video using local audio speech peaks without AI calls'
+                      : 'Turn off for instant upload & manual clipping'}
                   </span>
                 </div>
                 <input

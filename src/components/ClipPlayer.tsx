@@ -23,6 +23,16 @@ import {
   resolveNeonOutlineConfig,
   splitBeatIntoTwoLines,
 } from '../lib/neonOutline';
+import {
+  buildCinematicGlowCssTextShadow,
+  buildCinematicGlowWordKey,
+  computeCinematicGlowMetrics,
+  evaluateCinematicGlowFrame,
+  formatCssRgba,
+  resolveCinematicGlowConfig,
+  resolveCinematicGlowCssFontStack,
+  resolveCinematicGlowCssFontWeight,
+} from '../lib/cinematicGlow';
 import { AI_EDIT_EVENT_LABELS, evaluateAutoEditFrame } from '../lib/autoEditTimeline';
 
 interface ClipPlayerProps {
@@ -603,7 +613,8 @@ export function ClipPlayer({
     if (
       clip.captionStyle === 'none' &&
       clip.captionAnimation !== 'neon-outline' &&
-      clip.captionAnimation !== 'cinematic-neon'
+      clip.captionAnimation !== 'cinematic-neon' &&
+      clip.captionAnimation !== 'cinematic-glow'
     ) {
       return undefined;
     }
@@ -980,6 +991,171 @@ export function ClipPlayer({
             neonCfg.outlineColor,
             rgb2,
             `${beat.id}_cn2`
+          )}
+        </div>
+      );
+    }
+
+    if (anim === 'cinematic-glow') {
+      const cgCfg = resolveCinematicGlowConfig(clip.cinematicGlowConfig);
+      const { line1, line2 } = splitBeatIntoTwoLines(beat);
+      if (!line1 && !line2) return null;
+
+      const metrics = computeCinematicGlowMetrics({
+        width: stageSize.width,
+        height: stageSize.height,
+        cfg: cgCfg,
+        captionSize: clip.captionSize,
+        line1,
+        line2,
+      });
+
+      const frame = evaluateCinematicGlowFrame({
+        relTime: Math.max(0, captionTime - beat.start),
+        beatStart: beat.start,
+        beatEnd: beat.end,
+        words: beat.words,
+        l1Lines: metrics.l1Lines,
+        l2Lines: metrics.l2Lines,
+        cfg: cgCfg,
+      });
+
+      if (!frame.visible) return null;
+
+      const fontWeightCss = resolveCinematicGlowCssFontWeight(cgCfg.fontWeight);
+      const l1FontStack = resolveCinematicGlowCssFontStack(cgCfg.line1FontFamily);
+      const l2FontStack = resolveCinematicGlowCssFontStack(cgCfg.line2FontFamily);
+      const l1GlowHex = cgCfg.separateGlowPerLine ? cgCfg.line1GlowColor : cgCfg.glowColor;
+      const l2GlowHex = cgCfg.separateGlowPerLine ? cgCfg.line2GlowColor : cgCfg.glowColor;
+      const strokeCss =
+        cgCfg.strokeEnabled && cgCfg.strokeThickness > 0 && cgCfg.strokeOpacity > 0.01
+          ? `${metrics.strokePx.toFixed(2)}px ${formatCssRgba(cgCfg.strokeColor, cgCfg.strokeOpacity)}`
+          : '0px transparent';
+
+      const renderCinematicGlowLineGroup = (
+        lineNum: 1 | 2,
+        subLines: string[],
+        wordStates: typeof frame.l1Words,
+        fontPx: number,
+        letterSpacingPx: number,
+        fontStack: string,
+        lineHex: string,
+        glowHex: string,
+        keyPrefix: string
+      ) => {
+        if (subLines.length === 0) return null;
+        let wordCursor = 0;
+
+        return (
+          <div
+            style={{
+              fontFamily: fontStack,
+              fontWeight: fontWeightCss,
+              fontSize: `${fontPx.toFixed(2)}px`,
+              lineHeight: 1.08,
+              letterSpacing: `${letterSpacingPx.toFixed(2)}px`,
+              paddingLeft: `${(letterSpacingPx / 2).toFixed(2)}px`,
+              zIndex: 2,
+            }}
+            className={`relative text-center select-none ${cgCfg.uppercase ? 'uppercase' : ''}`}
+          >
+            {subLines.map((subLine, sIdx) => {
+              const tokens = subLine.trim().split(/\s+/).filter(Boolean);
+              return (
+                <div key={`${keyPrefix}_sub_${sIdx}`} className="whitespace-nowrap">
+                  {tokens.map((tok, tIdx) => {
+                    const globalWordIdx = wordCursor;
+                    const st = wordStates[wordCursor++];
+                    const op = st ? st.alpha : 1;
+                    const gf = st ? st.glowFactor : 0;
+                    const wordKey = buildCinematicGlowWordKey(beat.id, lineNum, globalWordIdx);
+                    const wordHex = cgCfg.wordColors[wordKey] || lineHex;
+                    const textShadow = buildCinematicGlowCssTextShadow({
+                      cfg: cgCfg,
+                      metrics,
+                      glowHex,
+                      glowFactor: gf,
+                    });
+                    return (
+                      <React.Fragment key={`${keyPrefix}_w_${sIdx}_${tIdx}`}>
+                        <span
+                          style={{
+                            opacity: op.toFixed(3),
+                            color: wordHex,
+                            WebkitTextFillColor: wordHex,
+                            WebkitTextStroke: strokeCss,
+                            paintOrder: 'stroke fill',
+                            textShadow,
+                            willChange: 'opacity',
+                          }}
+                          className="inline-block"
+                        >
+                          {tok}
+                        </span>
+                        {tIdx < tokens.length - 1 ? ' ' : ''}
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        );
+      };
+
+      const hammerDropShadow =
+        cgCfg.glowEnabled && cgCfg.glowIntensity > 0.05 && metrics.glowRadiusPx > 0.5
+          ? `drop-shadow(0 0 ${Math.max(2, metrics.glowRadiusPx * 0.55).toFixed(1)}px rgba(255,255,255,${Math.min(0.9, 0.72 * cgCfg.glowOpacity).toFixed(2)}))`
+          : undefined;
+
+      return (
+        <div
+          style={{
+            maxWidth: `${Math.round(metrics.safeMaxW)}px`,
+            gap: `${metrics.lineSpacingPx.toFixed(1)}px`,
+          }}
+          className="relative inline-flex flex-col items-center justify-center pointer-events-none"
+        >
+          {cgCfg.lightningGraphicEnabled && frame.hammerAlpha > 0.005 && (
+            <img
+              src="/assets/cinematic-glow-hammer.png"
+              alt=""
+              aria-hidden="true"
+              style={{
+                position: 'absolute',
+                left: `calc(50% + ${metrics.hammerCenterOffsetX.toFixed(1)}px)`,
+                top: `calc(50% + ${metrics.hammerCenterOffsetY.toFixed(1)}px)`,
+                width: `${metrics.hammerSizePx.toFixed(1)}px`,
+                height: `${metrics.hammerSizePx.toFixed(1)}px`,
+                transform: 'translate(-50%, -50%)',
+                opacity: frame.hammerAlpha.toFixed(3),
+                filter: hammerDropShadow,
+                zIndex: 1,
+                pointerEvents: 'none',
+              }}
+            />
+          )}
+          {renderCinematicGlowLineGroup(
+            1,
+            metrics.l1Lines,
+            frame.l1Words,
+            metrics.l1FontPx,
+            metrics.l1LetterSpacingPx,
+            l1FontStack,
+            cgCfg.line1Color,
+            l1GlowHex,
+            `${beat.id}_cg1`
+          )}
+          {renderCinematicGlowLineGroup(
+            2,
+            metrics.l2Lines,
+            frame.l2Words,
+            metrics.l2FontPx,
+            metrics.l2LetterSpacingPx,
+            l2FontStack,
+            cgCfg.line2Color,
+            l2GlowHex,
+            `${beat.id}_cg2`
           )}
         </div>
       );

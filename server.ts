@@ -16,11 +16,14 @@ import {
   runTaskWithFallback,
   runTtsWithFallback,
   getPublicModelCatalog,
+  probeModelsHealth,
   getProviderKeys,
   MODEL_REGISTRY,
+  type AiExecutionMode,
   type AiTaskType,
   type TaskCompatibilityRequirements,
 } from "./server/aiRouter.ts";
+import { registerPodcastRoutes } from "./server/podcastRoutes.ts";
 import {
   computeNeonOutlineMetrics,
   getCinematicNeonWordTimeline,
@@ -29,6 +32,12 @@ import {
   resolveNeonOutlineConfig,
   splitBeatIntoTwoLines,
 } from "./src/lib/neonOutline.ts";
+import {
+  buildCinematicGlowWordKey,
+  computeCinematicGlowMetrics,
+  getCinematicGlowTimeline,
+  resolveCinematicGlowConfig,
+} from "./src/lib/cinematicGlow.ts";
 import { AI_EDIT_STYLES } from "./src/lib/autoEditTimeline.ts";
 import type {
   AiEditDecision,
@@ -36,6 +45,7 @@ import type {
   AiVideoUnderstanding,
   AutoEditEventType,
   AutoEditTransitionType,
+  CinematicGlowConfig,
   NeonOutlineConfig,
 } from "./src/types.ts";
 
@@ -358,12 +368,14 @@ interface ClipCandidate {
     | "ae-drip-glow"
     | "neon-outline"
     | "cinematic-neon"
+    | "cinematic-glow"
     | "none";
   captionMode?: "phrase" | "single-word";
   captionOffset?: number;
   captionPosition: "bottom" | "middle" | "top";
   captionSize: "sm" | "md" | "lg";
   neonOutlineConfig?: NeonOutlineConfig;
+  cinematicGlowConfig?: CinematicGlowConfig;
   subtitleLanguage?: "auto" | "en" | "hinglish" | "hi" | "es";
   onScreenTextEnabled?: boolean;
   onScreenTextStyle?:
@@ -493,6 +505,7 @@ interface ProjectInternal {
   width: number;
   height: number;
   fps: number;
+  hasVideo?: boolean;
   hasAudio: boolean;
   createdAt: string;
   sourceUrl: string;
@@ -509,6 +522,7 @@ interface ProjectInternal {
     maxClips: number;
     aspectRatio: "9:16" | "1:1" | "16:9";
     focusTopic: string;
+    aiMode?: AiExecutionMode;
     aiModel?: string;
     autoApplyAiEdits?: boolean;
     autoSfx?: boolean;
@@ -985,6 +999,7 @@ function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettin
     maxClips: typeof s.maxClips === "number" ? Math.max(1, Math.min(10, s.maxClips)) : 5,
     aspectRatio,
     focusTopic: typeof s.focusTopic === "string" ? s.focusTopic.slice(0, 200) : "",
+    aiMode: sanitizeAiMode(s.aiMode),
     aiModel: typeof s.aiModel === "string" ? sanitizeAiModel(s.aiModel) : undefined,
     autoApplyAiEdits: typeof s.autoApplyAiEdits === "boolean" ? s.autoApplyAiEdits : true,
     autoSfx: typeof s.autoSfx === "boolean" ? s.autoSfx : true,
@@ -1016,38 +1031,70 @@ interface AiModelOption {
   supportsAudio: boolean;
 }
 
+function sanitizeAiMode(raw: unknown): AiExecutionMode {
+  if (raw === "pro") return "pro";
+  if (raw === "offline") return "offline";
+  if (raw === "resilient") return "resilient";
+  return "normal";
+}
+
 function sanitizeAiModel(raw: unknown): string {
   if (typeof raw !== "string") return "auto";
   const val = raw.trim().slice(0, 120);
   if (!val || val === "auto") return "auto";
+  if (val === "gemini-3.8-flash" || val === "gemini-3.1-flash-lite") {
+    return "gemini-3.5-flash-lite";
+  }
   if (MODEL_REGISTRY[val]) return val;
   return "auto";
 }
 
-function loadActiveAiModel(): string {
+function loadAiSettings(): { selectedModel: string; selectedMode: AiExecutionMode } {
   try {
     if (fs.existsSync(AI_SETTINGS_DB_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(AI_SETTINGS_DB_PATH, "utf-8")) as { selectedModel?: string };
-      if (parsed?.selectedModel) return sanitizeAiModel(parsed.selectedModel);
+      const parsed = JSON.parse(fs.readFileSync(AI_SETTINGS_DB_PATH, "utf-8")) as {
+        selectedModel?: string;
+        selectedMode?: string;
+      };
+      return {
+        selectedModel: sanitizeAiModel(parsed?.selectedModel || process.env.SELECTED_AI_MODEL || "auto"),
+        selectedMode: sanitizeAiMode(parsed?.selectedMode || "normal"),
+      };
     }
   } catch {
     // ignore corrupt config
   }
-  return sanitizeAiModel(process.env.SELECTED_AI_MODEL || "auto");
+  return {
+    selectedModel: sanitizeAiModel(process.env.SELECTED_AI_MODEL || "auto"),
+    selectedMode: "normal",
+  };
 }
 
-let activeAiModel: string = loadActiveAiModel();
+const loadedAiSettings = loadAiSettings();
+let activeAiModel: string = loadedAiSettings.selectedModel;
+let activeAiMode: AiExecutionMode = loadedAiSettings.selectedMode;
 
-function saveActiveAiModel(modelId: string): void {
+function saveAiSettings(modelId: string, mode?: AiExecutionMode): void {
   activeAiModel = sanitizeAiModel(modelId);
+  if (mode) {
+    activeAiMode = sanitizeAiMode(mode);
+  }
   try {
-    fs.writeFileSync(AI_SETTINGS_DB_PATH, JSON.stringify({ selectedModel: activeAiModel }, null, 2));
+    fs.writeFileSync(
+      AI_SETTINGS_DB_PATH,
+      JSON.stringify({ selectedModel: activeAiModel, selectedMode: activeAiMode }, null, 2)
+    );
   } catch {
     // ignore write error
   }
 }
 
 const aiModelContext = new AsyncLocalStorage<string>();
+const aiModeContext = new AsyncLocalStorage<AiExecutionMode>();
+
+function getActiveAiMode(overrideMode?: AiExecutionMode): AiExecutionMode {
+  return sanitizeAiMode(overrideMode || aiModeContext.getStore() || activeAiMode);
+}
 
 function getModelRouting(overrideModel?: string): {
   id: string;
@@ -1198,6 +1245,7 @@ async function generateWithFallback(
 
   return runTaskWithFallback({
     task: inferredTask,
+    mode: getActiveAiMode(),
     contents: opts.contents,
     config: opts.config,
     preferredModel: preferred,
@@ -1245,7 +1293,7 @@ async function probeWithFfmpegStderr(filePath: string) {
   return { formatName, duration, width, height, fps, hasAudio, codecName, pixFmt, hasVideo: Boolean(videoLineMatch) };
 }
 
-async function probeVideo(filePath: string) {
+async function probeVideo(filePath: string, allowAudioOnly = false) {
   try {
     const { stdout } = await execFileAsync(FFPROBE_BIN, [
       "-v",
@@ -1268,28 +1316,30 @@ async function probeVideo(filePath: string) {
     };
     const videoStream = info.streams?.find((s) => s.codec_type === "video");
     const audioStream = info.streams?.find((s) => s.codec_type === "audio");
-    if (!videoStream || !videoStream.width || !videoStream.height) {
+    const hasVideo = Boolean(videoStream && videoStream.width && videoStream.height);
+    if (!hasVideo && (!allowAudioOnly || !audioStream)) {
       throw new Error("Uploaded file does not contain a readable video stream.");
     }
 
     let fps = 30;
-    if (videoStream.r_frame_rate && videoStream.r_frame_rate.includes("/")) {
+    if (videoStream?.r_frame_rate && videoStream.r_frame_rate.includes("/")) {
       const [num, den] = videoStream.r_frame_rate.split("/").map(Number);
       if (num > 0 && den > 0) {
         fps = Math.round((num / den) * 100) / 100;
       }
     }
 
-    const duration = Number(info.format?.duration || videoStream.duration || 0);
+    const duration = Number(info.format?.duration || videoStream?.duration || audioStream?.duration || 0);
     if (!Number.isFinite(duration) || duration <= 0) {
-      throw new Error("Could not determine video duration.");
+      throw new Error("Could not determine media duration.");
     }
 
     return {
       duration,
-      width: videoStream.width,
-      height: videoStream.height,
+      width: videoStream?.width || 1280,
+      height: videoStream?.height || 720,
       fps,
+      hasVideo,
       hasAudio: Boolean(audioStream),
     };
   } catch (err) {
@@ -1298,17 +1348,19 @@ async function probeVideo(filePath: string) {
       throw err;
     }
     const parsed = await probeWithFfmpegStderr(filePath);
-    if (!parsed.hasVideo || !parsed.width || !parsed.height) {
+    const hasVideo = Boolean(parsed.hasVideo && parsed.width && parsed.height);
+    if (!hasVideo && (!allowAudioOnly || !parsed.hasAudio)) {
       throw new Error("Uploaded file does not contain a readable video stream.");
     }
     if (!Number.isFinite(parsed.duration) || parsed.duration <= 0) {
-      throw new Error("Could not determine video duration.");
+      throw new Error("Could not determine media duration.");
     }
     return {
       duration: parsed.duration,
-      width: parsed.width,
-      height: parsed.height,
-      fps: parsed.fps,
+      width: parsed.width || 1280,
+      height: parsed.height || 720,
+      fps: parsed.fps || 30,
+      hasVideo,
       hasAudio: parsed.hasAudio,
     };
   }
@@ -1322,13 +1374,19 @@ const browserPlayableCache = new Map<string, boolean>();
 
 function inferVideoMimeType(filePath: string, declared?: string): string {
   const clean = (declared || "").trim().toLowerCase();
-  if (clean.startsWith("video/") && clean !== "video/quicktime") {
+  if ((clean.startsWith("video/") || clean.startsWith("audio/")) && clean !== "video/quicktime") {
     return clean;
   }
   const ext = path.extname(filePath).toLowerCase();
   if (ext === ".webm") return "video/webm";
   if (ext === ".mov") return "video/quicktime";
   if (ext === ".mkv") return "video/x-matroska";
+  if (ext === ".mp3") return "audio/mpeg";
+  if (ext === ".wav") return "audio/wav";
+  if (ext === ".m4a") return "audio/mp4";
+  if (ext === ".aac") return "audio/aac";
+  if (ext === ".ogg") return "audio/ogg";
+  if (ext === ".flac") return "audio/flac";
   return "video/mp4";
 }
 
@@ -1734,12 +1792,14 @@ function buildAssContent(opts: {
     | "ae-drip-glow"
     | "neon-outline"
     | "cinematic-neon"
+    | "cinematic-glow"
     | "none";
   mode: "phrase" | "single-word";
   offset: number;
   position: "bottom" | "middle" | "top";
   size: "sm" | "md" | "lg";
   neonOutlineConfig?: NeonOutlineConfig;
+  cinematicGlowConfig?: CinematicGlowConfig;
   clipStart: number;
   clipEnd: number;
   captions: CaptionBeat[];
@@ -1852,6 +1912,7 @@ function buildAssContent(opts: {
     position,
     size,
     neonOutlineConfig,
+    cinematicGlowConfig,
     clipStart,
     clipEnd,
     captions,
@@ -2430,7 +2491,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     return { color: "&H00FFFFFF", italic: false };
   };
 
-  if (style !== "none" || animation === "neon-outline" || animation === "cinematic-neon") {
+  if (
+    style !== "none" ||
+    animation === "neon-outline" ||
+    animation === "cinematic-neon" ||
+    animation === "cinematic-glow"
+  ) {
     if (animation === "cinematic-neon") {
       const backdropCfg = resolveNeonOutlineConfig(neonOutlineConfig, "cinematic-neon");
       if (backdropCfg.cinematicBackdrop) {
@@ -2832,6 +2898,239 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             letterPx: metrics.l2LetterSpacingPx,
             isSolid: !neonCfg.outlinedSecondLine,
             colorAss: c2Ass,
+          });
+        }
+
+        continue;
+      }
+
+      if (animation === "cinematic-glow") {
+        const cgCfg = resolveCinematicGlowConfig(cinematicGlowConfig);
+        const { line1, line2 } = splitBeatIntoTwoLines(beat);
+        if (!line1 && !line2) continue;
+
+        const metrics = computeCinematicGlowMetrics({
+          width: outW,
+          height: outH,
+          cfg: cgCfg,
+          captionSize: size,
+          line1,
+          line2,
+        });
+
+        const tl = getCinematicGlowTimeline({
+          beatStart: adjStart,
+          beatEnd: adjEnd,
+          words: beat.words,
+          l1Lines: metrics.l1Lines,
+          l2Lines: metrics.l2Lines,
+          cfg: cgCfg,
+        });
+
+        const clipOffsetIntoBeat = Math.max(0, clipStart - adjStart);
+        const dialogueStart = Math.max(0, relStart);
+        const dialogueEnd = Math.min(
+          Math.max(0.05, clipEnd - clipStart),
+          relStart + Math.max(0.05, tl.exitEnd - clipOffsetIntoBeat)
+        );
+        if (dialogueEnd - dialogueStart < 0.04) continue;
+
+        const groupCenterY =
+          position === "top"
+            ? Math.round(outH * 0.12 + metrics.totalHeight / 2)
+            : position === "bottom"
+            ? Math.round(outH - outH * 0.12 - metrics.totalHeight / 2)
+            : customSplitY ?? Math.round(outH / 2);
+
+        const topY = groupCenterY - metrics.totalHeight / 2;
+        const y1 = Math.round(topY + metrics.l1BlockHeight / 2);
+        const y2 = Math.round(
+          topY +
+            metrics.l1BlockHeight +
+            (metrics.l1BlockHeight > 0 && metrics.l2BlockHeight > 0 ? metrics.lineSpacingPx : 0) +
+            metrics.l2BlockHeight / 2
+        );
+
+        const toAssColorTag = (hex: string) => `${hexToAssBgr(hex, 0).replace(/^&H00/, "&H")}&`;
+        const alphaByteHex = (op01: number) =>
+          Math.max(0, Math.min(255, Math.round((1 - clamp(op01, 0, 1)) * 255)))
+            .toString(16)
+            .padStart(2, "0")
+            .toUpperCase();
+
+        const boldTag = cgCfg.fontWeight === "medium" ? 0 : 1;
+        const accelStr =
+          cgCfg.animationTiming === "linear"
+            ? "1"
+            : cgCfg.animationTiming === "ease-in-out"
+            ? "0.7"
+            : "0.42";
+        const l1GlowHex = cgCfg.separateGlowPerLine ? cgCfg.line1GlowColor : cgCfg.glowColor;
+        const l2GlowHex = cgCfg.separateGlowPerLine ? cgCfg.line2GlowColor : cgCfg.glowColor;
+        const hasStroke =
+          cgCfg.strokeEnabled && cgCfg.strokeThickness > 0.05 && cgCfg.strokeOpacity > 0.01;
+        const strokeColorAss = toAssColorTag(cgCfg.strokeColor);
+        const strokeTargetAlphaHex = alphaByteHex(cgCfg.strokeOpacity);
+        const shadowColorAss = toAssColorTag(cgCfg.shadowColor);
+        const shadowAlphaHex = alphaByteHex(cgCfg.shadowOpacity);
+
+        const emitCinematicGlowAssLine = (params: {
+          lineNum: 1 | 2;
+          subLines: string[];
+          wordWindows: typeof tl.l1Windows;
+          yPos: number;
+          fontFamily: string;
+          fontPx: number;
+          letterPx: number;
+          lineColorHex: string;
+          glowColorHex: string;
+        }) => {
+          const {
+            lineNum,
+            subLines,
+            wordWindows,
+            yPos,
+            fontFamily,
+            fontPx,
+            letterPx,
+            lineColorHex,
+            glowColorHex,
+          } = params;
+          if (subLines.length === 0) return;
+
+          const glowAss = toAssColorTag(glowColorHex);
+          const lineColorAss = toAssColorTag(lineColorHex);
+
+          const buildTimedWords = (
+            layerKind: "outer-glow" | "inner-glow" | "shadow" | "core",
+            targetOp01: number,
+            targetBorderOp01 = 0
+          ): string => {
+            let wordIdx = 0;
+            const fillHex = alphaByteHex(targetOp01);
+            const bordHex = alphaByteHex(targetBorderOp01);
+            return subLines
+              .map((sub) => {
+                const tokens = sub.trim().split(/\s+/).filter(Boolean);
+                return tokens
+                  .map((tok) => {
+                    const globalIdx = wordIdx;
+                    const win = wordWindows[wordIdx++];
+                    const sSec = win ? win.startSec : 0.02;
+                    const eSec = win ? win.endSec : 0.24;
+                    const gSec = win ? win.glowEndSec : eSec;
+                    const wStartMs = Math.max(0, Math.round((sSec - clipOffsetIntoBeat) * 1000));
+                    const wEndMs = Math.max(
+                      wStartMs + 35,
+                      Math.round(((layerKind === "core" || layerKind === "shadow" ? eSec : gSec) - clipOffsetIntoBeat) * 1000)
+                    );
+                    const exitStartMs = Math.max(
+                      wEndMs + 10,
+                      Math.round((tl.exitStart - clipOffsetIntoBeat) * 1000)
+                    );
+                    const exitEndMs = Math.max(
+                      exitStartMs + 40,
+                      Math.round((tl.exitEnd - clipOffsetIntoBeat) * 1000)
+                    );
+                    const escapedW = escapeAssText(tok);
+                    const wordKey = buildCinematicGlowWordKey(beat.id, lineNum, globalIdx);
+                    const wordOverrideHex = cgCfg.wordColors[wordKey];
+                    const wordCoreColorTag = wordOverrideHex
+                      ? `\\1c${toAssColorTag(wordOverrideHex)}`
+                      : "";
+
+                    if (layerKind === "outer-glow" || layerKind === "inner-glow") {
+                      return `{\\1a&HFF&\\3a&HFF&\\t(${wStartMs},${wEndMs},${accelStr},\\1a&H${fillHex}&\\3a&H${bordHex}&)\\t(${exitStartMs},${exitEndMs},${accelStr},\\1a&HFF&\\3a&HFF&)}${escapedW}`;
+                    }
+                    if (layerKind === "shadow") {
+                      return `{\\1a&HFF&\\t(${wStartMs},${wEndMs},${accelStr},\\1a&H${shadowAlphaHex}&)\\t(${exitStartMs},${exitEndMs},${accelStr},\\1a&HFF&)}${escapedW}`;
+                    }
+                    if (hasStroke) {
+                      return `{${wordCoreColorTag}\\1a&HFF&\\3a&HFF&\\t(${wStartMs},${wEndMs},${accelStr},\\1a&H00&\\3a&H${strokeTargetAlphaHex}&)\\t(${exitStartMs},${exitEndMs},${accelStr},\\1a&HFF&\\3a&HFF&)}${escapedW}`;
+                    }
+                    return `{${wordCoreColorTag}\\1a&HFF&\\t(${wStartMs},${wEndMs},${accelStr},\\1a&H00&)\\t(${exitStartMs},${exitEndMs},${accelStr},\\1a&HFF&)}${escapedW}`;
+                  })
+                  .join(" ");
+              })
+              .join("\\N");
+          };
+
+          const hasGlow =
+            cgCfg.glowEnabled &&
+            cgCfg.glowIntensity > 0.01 &&
+            cgCfg.glowOpacity > 0.01 &&
+            metrics.glowRadiusPx > 0.1;
+
+          if (hasGlow) {
+            const gScale = clamp(cgCfg.glowIntensity * cgCfg.glowOpacity, 0, 2.0);
+            const outerBord = Math.max(
+              2.0,
+              (metrics.glowRadiusPx * 0.32 + metrics.glowBlurPx * 0.14) * cgCfg.glowSpread
+            );
+            const outerBlur = Math.max(4.0, Math.min(36, metrics.glowBlurPx * 1.55 + 5));
+            const innerBord = Math.max(
+              1.0,
+              (metrics.glowRadiusPx * 0.13 + metrics.glowBlurPx * 0.05) * cgCfg.glowSpread
+            );
+            const innerBlur = Math.max(2.0, Math.min(26, metrics.glowBlurPx * 0.72 + 2.5));
+
+            const outerFillOp = clamp(0.18 * gScale, 0.02, 0.52);
+            const outerBordOp = clamp(0.28 * gScale, 0.04, 0.65);
+            const innerFillOp = clamp(0.36 * gScale, 0.05, 0.75);
+            const innerBordOp = clamp(0.5 * gScale, 0.06, 0.85);
+
+            const glowBase = `\\an5\\q2\\pos(${centerX},${yPos})\\fn${fontFamily}\\b${boldTag}\\fs${fontPx.toFixed(1)}\\fsp${letterPx.toFixed(2)}\\1c${glowAss}\\3c${glowAss}\\shad0`;
+            lines.push(
+              `Dialogue: 1,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${glowBase}\\bord${outerBord.toFixed(2)}\\blur${outerBlur.toFixed(1)}}${buildTimedWords("outer-glow", outerFillOp, outerBordOp)}`
+            );
+            lines.push(
+              `Dialogue: 2,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${glowBase}\\bord${innerBord.toFixed(2)}\\blur${innerBlur.toFixed(1)}}${buildTimedWords("inner-glow", innerFillOp, innerBordOp)}`
+            );
+          }
+
+          if (cgCfg.shadowEnabled && cgCfg.shadowOpacity > 0.01) {
+            const sx = Math.round(centerX + metrics.shadowOffsetXPx);
+            const sy = Math.round(yPos + metrics.shadowOffsetYPx);
+            const sBlur = Math.max(0, Math.min(28, metrics.shadowBlurPx * 0.85));
+            const shadowBase = `\\an5\\q2\\pos(${sx},${sy})\\fn${fontFamily}\\b${boldTag}\\fs${fontPx.toFixed(1)}\\fsp${letterPx.toFixed(2)}\\1c${shadowColorAss}\\bord0\\shad0\\blur${sBlur.toFixed(1)}`;
+            lines.push(
+              `Dialogue: 3,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${shadowBase}}${buildTimedWords("shadow", cgCfg.shadowOpacity)}`
+            );
+          }
+
+          const coreBord = hasStroke ? metrics.strokePx : 0;
+          const coreStrokeTags = hasStroke ? `\\3c${strokeColorAss}` : `\\3c${lineColorAss}`;
+          const coreBase = `\\an5\\q2\\pos(${centerX},${yPos})\\fn${fontFamily}\\b${boldTag}\\fs${fontPx.toFixed(1)}\\fsp${letterPx.toFixed(2)}\\1c${lineColorAss}${coreStrokeTags}\\shad0\\bord${coreBord.toFixed(2)}\\blur0.25`;
+          lines.push(
+            `Dialogue: 4,${formatAssTime(dialogueStart)},${formatAssTime(dialogueEnd)},NeonBase,,0,0,0,,{${coreBase}}${buildTimedWords("core", 1.0, hasStroke ? cgCfg.strokeOpacity : 0)}`
+          );
+        };
+
+        if (metrics.l1Lines.length > 0) {
+          emitCinematicGlowAssLine({
+            lineNum: 1,
+            subLines: metrics.l1Lines,
+            wordWindows: tl.l1Windows,
+            yPos: y1,
+            fontFamily: cgCfg.line1FontFamily,
+            fontPx: metrics.l1FontPx,
+            letterPx: metrics.l1LetterSpacingPx,
+            lineColorHex: cgCfg.line1Color,
+            glowColorHex: l1GlowHex,
+          });
+        }
+
+        if (metrics.l2Lines.length > 0) {
+          emitCinematicGlowAssLine({
+            lineNum: 2,
+            subLines: metrics.l2Lines,
+            wordWindows: tl.l2Windows,
+            yPos: y2,
+            fontFamily: cgCfg.line2FontFamily,
+            fontPx: metrics.l2FontPx,
+            letterPx: metrics.l2LetterSpacingPx,
+            lineColorHex: cgCfg.line2Color,
+            glowColorHex: l2GlowHex,
           });
         }
 
@@ -3963,6 +4262,223 @@ function buildViralFxFilters(opts: {
   return filters;
 }
 
+async function analyzeVideoOffline(
+  project: ProjectInternal,
+  settings: {
+    videoMode?: "standard" | "streamer";
+    autoEditStyle?: AiEditStyle;
+    targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
+    minDuration: number;
+    maxDuration?: number;
+    minClips: number;
+    maxClips: number;
+    aspectRatio: "9:16" | "1:1" | "16:9";
+    focusTopic: string;
+    aiMode?: AiExecutionMode;
+    aiModel?: string;
+    autoApplyAiEdits?: boolean;
+    autoSfx?: boolean;
+  },
+  onStage?: (stage: string) => void
+): Promise<{
+  summary: string;
+  clips: ClipCandidate[];
+  transcript: TranscriptLine[];
+}> {
+  const projWorkDir = path.join(WORK_DIR, project.id);
+  fs.mkdirSync(projWorkDir, { recursive: true });
+  onStage?.("Offline Mode: segmenting video locally without AI models...");
+
+  const requestedMin =
+    settings.minDuration > 0
+      ? settings.minDuration
+      : settings.targetDuration === "7-17s"
+      ? 7
+      : settings.targetDuration === "short"
+      ? 10
+      : settings.targetDuration === "medium"
+      ? 28
+      : settings.targetDuration === "long"
+      ? 55
+      : 15;
+  const requestedMax =
+    (settings.maxDuration ?? 0) > 0
+      ? (settings.maxDuration as number)
+      : settings.targetDuration === "7-17s"
+      ? 17
+      : settings.targetDuration === "short"
+      ? 28
+      : settings.targetDuration === "medium"
+      ? 58
+      : settings.targetDuration === "long"
+      ? 90
+      : 45;
+
+  const totalDur = Math.max(2, project.duration);
+  const clipCount = Math.max(
+    1,
+    Math.min(
+      settings.maxClips || 4,
+      Math.max(settings.minClips || 2, Math.floor(totalDur / Math.max(8, requestedMin)))
+    )
+  );
+  const effectiveClipCount = Math.max(1, Math.min(clipCount, Math.max(1, Math.floor(totalDur / 2))));
+  const idealLen = clamp(
+    Math.min(requestedMax, Math.max(requestedMin, totalDur / effectiveClipCount)),
+    Math.min(4, totalDur),
+    totalDur
+  );
+
+  // Detect local speech/scene peaks purely via FFmpeg if video is reasonable length
+  let anchorTimes: number[] = [];
+  if (project.hasAudio && totalDur <= 600) {
+    try {
+      const wavPath = path.join(projWorkDir, `offline_scan_${Date.now()}.wav`);
+      await execFileAsync(
+        FFMPEG_BIN,
+        [
+          "-y",
+          "-i",
+          project.filePath,
+          "-vn",
+          "-ac",
+          "1",
+          "-ar",
+          "16000",
+          "-c:a",
+          "pcm_s16le",
+          wavPath,
+        ],
+        { timeout: 25000 }
+      );
+      if (fs.existsSync(wavPath)) {
+        const speech = await detectSpeechIntervals(wavPath, totalDur);
+        anchorTimes = speech
+          .filter((w) => w.end - w.start >= 0.4)
+          .map((w) => w.start);
+        try {
+          fs.unlinkSync(wavPath);
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // Fallback to evenly spaced segments
+    }
+  }
+
+  const activeVideoMode = settings.videoMode || project.videoMode || "standard";
+  const autoApplyEdits = settings.autoApplyAiEdits !== false;
+  const autoSfx = autoApplyEdits && settings.autoSfx !== false;
+  const baseName = project.originalName.replace(/\.[^.]+$/, "").slice(0, 32) || "Clip";
+
+  const clips: ClipCandidate[] = [];
+  const step = Math.max(1, (totalDur - Math.min(idealLen, totalDur)) / Math.max(1, effectiveClipCount - 1));
+
+  onStage?.("Offline Mode: generating local clip thumbnails...");
+  for (let i = 0; i < effectiveClipCount; i++) {
+    let startTime = effectiveClipCount === 1 ? 0 : Math.min(totalDur - 2, i * step);
+    // Snap near a detected speech onset if one lies within +/- 2.5s
+    const nearestSpeech = anchorTimes.find((t) => Math.abs(t - startTime) <= 2.5);
+    if (typeof nearestSpeech === "number") {
+      startTime = clamp(nearestSpeech, 0, Math.max(0, totalDur - 2));
+    }
+    const endTime = clamp(
+      startTime + idealLen,
+      Math.min(totalDur, startTime + Math.min(4, totalDur)),
+      totalDur
+    );
+    const clipStartNum = Number(startTime.toFixed(2));
+    const clipEndNum = Number(endTime.toFixed(2));
+
+    const clipId = `clip_${crypto.randomBytes(4).toString("hex")}`;
+    const thumbPath = path.join(projWorkDir, `${clipId}.jpg`);
+    try {
+      await generateClipThumbnail(
+        project.filePath,
+        thumbPath,
+        Math.min(clipEndNum - 0.15, clipStartNum + Math.min(1.5, (clipEndNum - clipStartNum) * 0.25))
+      );
+    } catch {
+      // fallback thumbnail
+    }
+
+    const title = `${baseName} · Part ${i + 1}`;
+    const banner = `${baseName.toUpperCase()} PART ${i + 1}`;
+    clips.push({
+      id: clipId,
+      title,
+      hook: `Offline segment ${i + 1} (${Math.round(clipEndNum - clipStartNum)}s) — ready for manual editing`,
+      viralityScore: 80,
+      scoreBreakdown: { hook: 80, flow: 80, value: 80, trend: 80 },
+      category: "Offline Cut",
+      startTime: clipStartNum,
+      endTime: clipEndNum,
+      reason: "Created locally in Offline Mode without AI models.",
+      focusX: 0.5,
+      aspectRatio: settings.aspectRatio,
+      cropMode: activeVideoMode === "streamer" ? "split" : "fill",
+      splitRatio: 0.44,
+      splitDivider: activeVideoMode !== "streamer",
+      colorGrade: autoApplyEdits ? (activeVideoMode === "streamer" ? "speed-crisp" : "viral-hdr") : "none",
+      sharpness: autoApplyEdits ? (activeVideoMode === "streamer" ? 65 : 35) : 0,
+      ccBrightness: activeVideoMode === "streamer" && autoApplyEdits ? 2 : 0,
+      ccContrast: activeVideoMode === "streamer" && autoApplyEdits ? 10 : 0,
+      ccSaturation: activeVideoMode === "streamer" && autoApplyEdits ? 12 : 0,
+      beatPulse: autoApplyEdits,
+      impactShake: autoApplyEdits && activeVideoMode === "streamer",
+      impactFlash: autoApplyEdits && activeVideoMode === "streamer",
+      endingEffect: activeVideoMode === "streamer" ? "busted" : "none",
+      endingEmoji: activeVideoMode === "streamer" ? "😂" : "",
+      captionStyle: autoApplyEdits ? (activeVideoMode === "streamer" ? "speed-viral" : "hormozi") : "none",
+      captionAnimation: activeVideoMode === "streamer" ? "blur-slam" : "word-pop",
+      captionMode: "phrase",
+      captionOffset: 0,
+      captionPosition: activeVideoMode === "streamer" ? "middle" : "bottom",
+      captionSize: "md",
+      onScreenTextEnabled: autoApplyEdits,
+      onScreenTextStyle: "white-box",
+      onScreenTextAnimation: "none",
+      onScreenTextPosition: "top",
+      onScreenTextX: 50,
+      onScreenTextY: 12,
+      onScreenTexts: autoApplyEdits
+        ? [
+            {
+              id: `ost_off_${clipId}`,
+              text: banner,
+              start: clipStartNum,
+              end: Number(Math.min(clipEndNum, clipStartNum + 4).toFixed(2)),
+            },
+          ]
+        : [],
+      sfxEnabled: autoSfx,
+      sfxCues: autoSfx
+        ? [
+            {
+              id: `sfx_off_${clipId}_0`,
+              sfxId: "ding",
+              time: Number(Math.min(clipEndNum - 0.3, clipStartNum + 0.15).toFixed(2)),
+              volume: 0.75,
+              reason: "Offline opening cue",
+            },
+          ]
+        : [],
+      captions: [],
+      thumbnailUrl: fs.existsSync(thumbPath)
+        ? `/api/videos/${project.id}/clip-thumb/${clipId}`
+        : `/api/videos/${project.id}/thumbnail/0`,
+      isCustom: true,
+    });
+  }
+
+  return {
+    summary: "Offline local project — clips created without AI models. Edit trim points, captions, framing, and SFX directly in Studio.",
+    clips,
+    transcript: [],
+  };
+}
+
 async function analyzeWithGemini(
   project: ProjectInternal,
   settings: {
@@ -3975,15 +4491,39 @@ async function analyzeWithGemini(
     maxClips: number;
     aspectRatio: "9:16" | "1:1" | "16:9";
     focusTopic: string;
+    aiMode?: AiExecutionMode;
     aiModel?: string;
     autoApplyAiEdits?: boolean;
     autoSfx?: boolean;
   },
   onStage?: (stage: string) => void
 ) {
+  const effectiveMode = getActiveAiMode(settings.aiMode);
+  if (effectiveMode === "offline") {
+    return await analyzeVideoOffline(project, settings, onStage);
+  }
   const effectiveModel = sanitizeAiModel(settings.aiModel || aiModelContext.getStore() || activeAiModel);
-  return aiModelContext.run(effectiveModel, async () => {
-    return await analyzeWithGeminiInner(project, settings, onStage);
+  return aiModeContext.run(effectiveMode, async () => {
+    return aiModelContext.run(effectiveModel, async () => {
+      if (effectiveMode === "resilient") {
+        try {
+          return await analyzeWithGeminiInner(project, { ...settings, aiMode: effectiveMode }, onStage);
+        } catch (resilientErr) {
+          console.warn(
+            "[Smart Hybrid Mode] AI providers busy/limited during analysis; switching to local speech segmentation:",
+            resilientErr instanceof Error ? resilientErr.message.slice(0, 160) : resilientErr
+          );
+          onStage?.("Smart Hybrid: AI providers busy — segmenting clips locally...");
+          const offlineRes = await analyzeVideoOffline(project, settings, onStage);
+          return {
+            ...offlineRes,
+            summary:
+              "Smart Hybrid Mode: AI providers experienced a temporary demand spike, so clips were segmented locally via speech detection. Re-run anytime when AI demand clears.",
+          };
+        }
+      }
+      return await analyzeWithGeminiInner(project, { ...settings, aiMode: effectiveMode }, onStage);
+    });
   });
 }
 
@@ -3999,12 +4539,14 @@ async function analyzeWithGeminiInner(
     maxClips: number;
     aspectRatio: "9:16" | "1:1" | "16:9";
     focusTopic: string;
+    aiMode?: AiExecutionMode;
     aiModel?: string;
     autoApplyAiEdits?: boolean;
     autoSfx?: boolean;
   },
   onStage?: (stage: string) => void
 ) {
+  const effectiveMode = getActiveAiMode(settings.aiMode);
   const ai = getAiClientOrNull();
   const projWorkDir = path.join(WORK_DIR, project.id);
   fs.mkdirSync(projWorkDir, { recursive: true });
@@ -4025,13 +4567,18 @@ async function analyzeWithGeminiInner(
 
   try {
     // 1 & 2. Run audio extraction + ASR and parallel keyframe sampling concurrently
+    const modeBadge =
+      effectiveMode === "pro" ? "Pro AI" : effectiveMode === "resilient" ? "Hybrid AI" : "Normal AI";
     onStage?.(
       project.hasAudio
-        ? "Extracting audio, running ASR & sampling visual keyframes..."
-        : "Sampling visual keyframes..."
+        ? `[${modeBadge}] Extracting audio, running ASR & sampling keyframes...`
+        : `[${modeBadge}] Sampling visual keyframes...`
     );
 
-    const frameCount = Math.min(6, Math.max(4, Math.floor(project.duration / 8)));
+    const frameCount =
+      effectiveMode === "pro"
+        ? Math.min(8, Math.max(5, Math.floor(project.duration / 6)))
+        : Math.min(6, Math.max(4, Math.floor(project.duration / 8)));
     const frameTimestamps: number[] = Array.from({ length: frameCount }, (_, i) => {
       const ts = Math.min(
         Math.max(0.2, ((i + 0.5) / frameCount) * project.duration),
@@ -4132,6 +4679,7 @@ async function analyzeWithGeminiInner(
         try {
           const asrResp = await runTaskWithFallback({
             task: "audio_transcription",
+            mode: effectiveMode,
             asrHint: settings.focusTopic || undefined,
             requirements: {
               requiresAudioTranscription: true,
@@ -4345,31 +4893,32 @@ Instructions:
         },
         contents: { parts: primaryParts },
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          thinkingConfig: {
+            thinkingLevel: effectiveMode === "pro" ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+          },
           responseMimeType: "application/json",
           responseSchema: analysisSchema,
         },
       });
     } catch (primaryErr) {
-      if (verbatimFullTranscript || fullAudioPart || frameParts.length > 0) {
+      const canDropAudio =
+        Boolean(fullAudioPart) &&
+        Boolean(verbatimFullTranscript || frameParts.length > 0) &&
+        (effectiveMode === "resilient" || !isRetryableGeminiError(primaryErr));
+      if (canDropAudio) {
         onStage?.("Switching to next best compatible AI model for video analysis...");
         const leanParts: Array<
           | { text: string }
           | { inlineData: { mimeType: string; data: string } }
           | { fileData: { mimeType: string; fileUri: string } }
-        > = [];
-        const hasAudioWithoutTranscript = Boolean(!verbatimFullTranscript && fullAudioPart);
-        if (hasAudioWithoutTranscript && fullAudioPart) {
-          leanParts.push(fullAudioPart);
-        }
-        leanParts.push(...frameParts, { text: promptText });
+        > = [...frameParts, { text: promptText }];
         response = await generateWithFallback(ai, {
           task: "video_analysis",
           requirements: {
             requiresVision: frameParts.length > 0,
             requiresJson: true,
-            requiresAudioInput: hasAudioWithoutTranscript,
-            hasFileDataUri: hasAudioWithoutTranscript && Boolean(fullAudioPart && "fileData" in fullAudioPart),
+            requiresAudioInput: false,
+            hasFileDataUri: false,
           },
           contents: { parts: leanParts },
           config: {
@@ -5472,6 +6021,7 @@ async function alignSingleAudioSegmentWithGemini(opts: {
   try {
     const asrRes = await runTaskWithFallback({
       task: "audio_transcription",
+      mode: getActiveAiMode(),
       asrHint: contextHint || undefined,
       asrLanguage: language,
       requirements: {
@@ -5692,6 +6242,26 @@ async function generateClipCaptionsWithGemini(
   contextHint?: string,
   language: SubtitleLanguage = "auto"
 ): Promise<CaptionBeat[]> {
+  if (getActiveAiMode() === "offline") {
+    const dur = Math.max(1, endTime - startTime);
+    const step = clamp(dur / Math.max(2, Math.min(6, Math.round(dur / 3))), 1.5, 4);
+    const beats: CaptionBeat[] = [];
+    let t = startTime;
+    let idx = 0;
+    while (t < endTime - 0.3 && idx < 12) {
+      const nextT = Math.min(endTime, t + step);
+      beats.push({
+        id: `cap_off_${Date.now().toString(36)}_${idx}`,
+        start: Number(t.toFixed(2)),
+        end: Number(nextT.toFixed(2)),
+        text: `Caption ${idx + 1} (edit text)`,
+        emphasisWord: `Caption`,
+      });
+      t = nextT;
+      idx++;
+    }
+    return beats;
+  }
   const ai = getAiClientOrNull();
   const projWorkDir = path.join(WORK_DIR, project.id);
   fs.mkdirSync(projWorkDir, { recursive: true });
@@ -5701,45 +6271,85 @@ async function generateClipCaptionsWithGemini(
   const clipAudioPath = path.join(projWorkDir, `slice_${uid}.${useWav ? "wav" : "mp3"}`);
   const cleanAudioPath = path.join(projWorkDir, `slice_clean_${uid}.wav`);
 
+  const buildResilientLocalCaptions = (
+    speechWindows?: Array<{ start: number; end: number }>
+  ): CaptionBeat[] => {
+    if (speechWindows && speechWindows.length > 0) {
+      return speechWindows.slice(0, 18).map((sw, idx) => ({
+        id: `cap_hyb_${Date.now().toString(36)}_${idx}`,
+        start: Number((startTime + sw.start).toFixed(2)),
+        end: Number(Math.max(startTime + sw.start + 0.35, Math.min(endTime, startTime + sw.end)).toFixed(2)),
+        text: `Speech beat ${idx + 1} (edit text)`,
+        emphasisWord: `beat`,
+      }));
+    }
+    const step = clamp(dur / Math.max(2, Math.min(6, Math.round(dur / 3))), 1.5, 4);
+    const beats: CaptionBeat[] = [];
+    let t = startTime;
+    let idx = 0;
+    while (t < endTime - 0.3 && idx < 12) {
+      const nextT = Math.min(endTime, t + step);
+      beats.push({
+        id: `cap_hyb_${Date.now().toString(36)}_${idx}`,
+        start: Number(t.toFixed(2)),
+        end: Number(nextT.toFixed(2)),
+        text: `Caption ${idx + 1} (edit text)`,
+        emphasisWord: `Caption`,
+      });
+      t = nextT;
+      idx++;
+    }
+    return beats;
+  };
+
   try {
     if (!project.hasAudio) {
       const thumbPath = path.join(projWorkDir, `slice_frame_${uid}.jpg`);
       await generateClipThumbnail(project.filePath, thumbPath, startTime + dur * 0.5);
       if (!fs.existsSync(thumbPath)) return [];
       const langRule = getSubtitleLanguageInstruction(language);
-      const visualResp = await generateWithFallback(ai, {
-        task: "caption_generation",
-        requirements: { requiresVision: true, requiresAudioInput: false, requiresJson: true },
-        contents: {
-          parts: [
-            { inlineData: { mimeType: "image/jpeg", data: fs.readFileSync(thumbPath).toString("base64") } },
-            {
-              text: `This ${dur.toFixed(1)}s video clip has no audio track. Create concise punchy visual caption beats across [0, ${dur.toFixed(1)}]. ${langRule}`,
-            },
-          ],
-        },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                start: { type: Type.NUMBER },
-                end: { type: Type.NUMBER },
-                text: { type: Type.STRING },
-                emphasisWord: { type: Type.STRING },
+      let visualResp;
+      try {
+        visualResp = await generateWithFallback(ai, {
+          task: "caption_generation",
+          requirements: { requiresVision: true, requiresAudioInput: false, requiresJson: true },
+          contents: {
+            parts: [
+              { inlineData: { mimeType: "image/jpeg", data: fs.readFileSync(thumbPath).toString("base64") } },
+              {
+                text: `This ${dur.toFixed(1)}s video clip has no audio track. Create concise punchy visual caption beats across [0, ${dur.toFixed(1)}]. ${langRule}`,
               },
-              required: ["start", "end", "text"],
+            ],
+          },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  start: { type: Type.NUMBER },
+                  end: { type: Type.NUMBER },
+                  text: { type: Type.STRING },
+                  emphasisWord: { type: Type.STRING },
+                },
+                required: ["start", "end", "text"],
+              },
             },
           },
-        },
-      });
-      try {
-        if (fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath);
-      } catch {
-        // ignore
+        });
+      } catch (visErr) {
+        if (getActiveAiMode() === "resilient") {
+          return buildResilientLocalCaptions();
+        }
+        throw visErr;
+      } finally {
+        try {
+          if (fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath);
+        } catch {
+          // ignore
+        }
       }
       const parsed = JSON.parse((visualResp.text ?? "[]").trim());
       return Array.isArray(parsed)
@@ -5810,79 +6420,87 @@ async function generateClipCaptionsWithGemini(
       words?: Array<{ word: string; start: number; end: number }>;
     }> = [];
 
-    if (chunks.length > 1 && wavChunkInfo) {
-      const bytesPerSec = wavChunkInfo.sampleRate * 2;
-      const chunkResults = new Array<typeof allAlignedBeats>(chunks.length);
-      const concurrency = 2;
-      for (let i = 0; i < chunks.length; i += concurrency) {
-        const batch = chunks.slice(i, i + concurrency);
-        await Promise.all(
-          batch.map(async (seg, bOffset) => {
-            const idx = i + bOffset;
-            const segDur = Math.max(0.5, seg.end - seg.start);
-            const startByte = Math.floor(seg.start * bytesPerSec) & ~1;
-            const endByte = Math.min(wavChunkInfo.dataSize, Math.ceil(seg.end * bytesPerSec) & ~1);
-            const pcmSlice = rawAsrBuf.subarray(wavChunkInfo.dataOffset + startByte, wavChunkInfo.dataOffset + endByte);
-            const segWav = buildWavFromPcm(pcmSlice, wavChunkInfo.sampleRate);
+    try {
+      if (chunks.length > 1 && wavChunkInfo) {
+        const bytesPerSec = wavChunkInfo.sampleRate * 2;
+        const chunkResults = new Array<typeof allAlignedBeats>(chunks.length);
+        const concurrency = 2;
+        for (let i = 0; i < chunks.length; i += concurrency) {
+          const batch = chunks.slice(i, i + concurrency);
+          await Promise.all(
+            batch.map(async (seg, bOffset) => {
+              const idx = i + bOffset;
+              const segDur = Math.max(0.5, seg.end - seg.start);
+              const startByte = Math.floor(seg.start * bytesPerSec) & ~1;
+              const endByte = Math.min(wavChunkInfo.dataSize, Math.ceil(seg.end * bytesPerSec) & ~1);
+              const pcmSlice = rawAsrBuf.subarray(wavChunkInfo.dataOffset + startByte, wavChunkInfo.dataOffset + endByte);
+              const segWav = buildWavFromPcm(pcmSlice, wavChunkInfo.sampleRate);
 
-            const segWindows = envelope.speechWindows
-              .filter((w) => w.end > seg.start && w.start < seg.end)
-              .map((w) => ({
-                start: Number(Math.max(0, w.start - seg.start).toFixed(3)),
-                end: Number(Math.min(segDur, w.end - seg.start).toFixed(3)),
+              const segWindows = envelope.speechWindows
+                .filter((w) => w.end > seg.start && w.start < seg.end)
+                .map((w) => ({
+                  start: Number(Math.max(0, w.start - seg.start).toFixed(3)),
+                  end: Number(Math.min(segDur, w.end - seg.start).toFixed(3)),
+                }));
+              const segOnsets = envelope.vocalOnsets
+                .filter((t) => t >= seg.start && t <= seg.end)
+                .map((t) => Number((t - seg.start).toFixed(3)));
+
+              const segBeats = await alignSingleAudioSegmentWithGemini({
+                ai,
+                audioPart: { inlineData: { mimeType: "audio/wav", data: segWav.toString("base64") } },
+                segDur,
+                segOffset: seg.start,
+                clipStartTime: startTime,
+                speechWindows: segWindows.length > 0 ? segWindows : [{ start: 0, end: segDur }],
+                vocalOnsets: segOnsets,
+                contextHint,
+                language,
+              });
+
+              chunkResults[idx] = segBeats.map((sb) => ({
+                ...sb,
+                start: Number(sb.start || 0) + seg.start,
+                end: Number(sb.end || 0) + seg.start,
+                words: Array.isArray(sb.words)
+                  ? sb.words.map((w) => ({
+                      ...w,
+                      start: Number(w.start || 0) + seg.start,
+                      end: Number(w.end || 0) + seg.start,
+                    }))
+                  : undefined,
               }));
-            const segOnsets = envelope.vocalOnsets
-              .filter((t) => t >= seg.start && t <= seg.end)
-              .map((t) => Number((t - seg.start).toFixed(3)));
-
-            const segBeats = await alignSingleAudioSegmentWithGemini({
-              ai,
-              audioPart: { inlineData: { mimeType: "audio/wav", data: segWav.toString("base64") } },
-              segDur,
-              segOffset: seg.start,
-              clipStartTime: startTime,
-              speechWindows: segWindows.length > 0 ? segWindows : [{ start: 0, end: segDur }],
-              vocalOnsets: segOnsets,
-              contextHint,
-              language,
-            });
-
-            chunkResults[idx] = segBeats.map((sb) => ({
-              ...sb,
-              start: Number(sb.start || 0) + seg.start,
-              end: Number(sb.end || 0) + seg.start,
-              words: Array.isArray(sb.words)
-                ? sb.words.map((w) => ({
-                    ...w,
-                    start: Number(w.start || 0) + seg.start,
-                    end: Number(w.end || 0) + seg.start,
-                  }))
-                : undefined,
-            }));
-          })
-        );
-      }
-      for (const cr of chunkResults) {
-        if (cr) allAlignedBeats.push(...cr);
-      }
-    } else {
-      const segBeats = await alignSingleAudioSegmentWithGemini({
-        ai,
-        audioPart: {
-          inlineData: {
-            mimeType: useWav ? "audio/wav" : "audio/mp3",
-            data: rawAsrBuf.toString("base64"),
+            })
+          );
+        }
+        for (const cr of chunkResults) {
+          if (cr) allAlignedBeats.push(...cr);
+        }
+      } else {
+        const segBeats = await alignSingleAudioSegmentWithGemini({
+          ai,
+          audioPart: {
+            inlineData: {
+              mimeType: useWav ? "audio/wav" : "audio/mp3",
+              data: rawAsrBuf.toString("base64"),
+            },
           },
-        },
-        segDur: dur,
-        segOffset: 0,
-        clipStartTime: startTime,
-        speechWindows: envelope.speechWindows,
-        vocalOnsets: envelope.vocalOnsets,
-        contextHint,
-        language,
-      });
-      allAlignedBeats.push(...segBeats);
+          segDur: dur,
+          segOffset: 0,
+          clipStartTime: startTime,
+          speechWindows: envelope.speechWindows,
+          vocalOnsets: envelope.vocalOnsets,
+          contextHint,
+          language,
+        });
+        allAlignedBeats.push(...segBeats);
+      }
+    } catch (alignErr) {
+      if (getActiveAiMode() === "resilient") {
+        console.warn("[Smart Hybrid Mode] AI captions failed on spike; returning acoustic speech-burst caption slots.");
+        return buildResilientLocalCaptions(envelope.speechWindows);
+      }
+      throw alignErr;
     }
 
     return normalizeAlignedBeats(
@@ -5929,6 +6547,44 @@ async function generateOnScreenTextForClip(
   const hook = String(params.hook || "").trim();
   const captions = Array.isArray(params.captions) ? params.captions : [];
 
+  const buildLocalOnScreenTextItems = (): OnScreenTextItem[] => {
+    const rawText = (title || hook || "WATCH THIS")
+      .replace(/·.*$/, "")
+      .trim()
+      .split(/\s+/)
+      .slice(0, 6)
+      .join(" ")
+      .toUpperCase();
+    if (mode === "callouts" && dur >= 6) {
+      return [
+        {
+          id: `ost_loc_${Date.now()}_0`,
+          text: rawText || "WATCH THIS",
+          start: Number(startTime.toFixed(2)),
+          end: Number(Math.min(endTime, startTime + Math.min(4, dur * 0.45)).toFixed(2)),
+        },
+        {
+          id: `ost_loc_${Date.now()}_1`,
+          text: "KEY MOMENT",
+          start: Number((startTime + dur * 0.5).toFixed(2)),
+          end: Number(endTime.toFixed(2)),
+        },
+      ];
+    }
+    return [
+      {
+        id: `ost_loc_${Date.now()}_0`,
+        text: rawText || "WATCH THIS",
+        start: Number(startTime.toFixed(2)),
+        end: Number((mode === "full" ? endTime : Math.min(endTime, startTime + 4.5)).toFixed(2)),
+      },
+    ];
+  };
+
+  if (getActiveAiMode() === "offline") {
+    return buildLocalOnScreenTextItems();
+  }
+
   const transcriptSnippet = captions
     .map((c) => `[${Math.max(0, c.start - startTime).toFixed(1)}s] ${c.text}`)
     .join(" ");
@@ -5973,15 +6629,23 @@ Rules:
     },
   };
 
-  const response = await generateWithFallback(ai, {
-    task: "text_generation",
-    contents: promptBody,
-    config: {
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      responseMimeType: "application/json",
-      responseSchema,
-    },
-  });
+  let response;
+  try {
+    response = await generateWithFallback(ai, {
+      task: "text_generation",
+      contents: promptBody,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: "application/json",
+        responseSchema,
+      },
+    });
+  } catch (err) {
+    if (getActiveAiMode() === "resilient") {
+      return buildLocalOnScreenTextItems();
+    }
+    throw err;
+  }
 
   const items = JSON.parse((response.text ?? "[]").trim()) as Array<{
     text: string;
@@ -6036,6 +6700,41 @@ async function generateAutoSfxForClip(
       ? params.intensity
       : "balanced";
   const captions = Array.isArray(params.captions) ? params.captions : [];
+
+  const buildLocalSfxCues = (reasonPrefix: string): SfxCue[] => {
+    const cues: SfxCue[] = [
+      {
+        id: `sfx_loc_${Date.now()}_0`,
+        sfxId: videoMode === "streamer" ? "shocked" : "ding",
+        time: Number(Math.min(endTime - 0.25, startTime + 0.15).toFixed(2)),
+        volume: 0.78,
+        reason: `${reasonPrefix} opening cue`,
+      },
+    ];
+    if (intensity !== "subtle" && dur >= 5) {
+      cues.push({
+        id: `sfx_loc_${Date.now()}_1`,
+        sfxId: videoMode === "streamer" ? "boom" : "core",
+        time: Number((startTime + dur * 0.5).toFixed(2)),
+        volume: 0.72,
+        reason: `${reasonPrefix} midpoint accent`,
+      });
+    }
+    if (endingEffect !== "none" || intensity === "hype") {
+      cues.push({
+        id: `sfx_loc_${Date.now()}_2`,
+        sfxId: endingEffect === "busted" || endingEffect === "wasted" ? "faaah" : "camera-flash",
+        time: Number(Math.max(startTime + 0.5, endTime - 0.6).toFixed(2)),
+        volume: 0.85,
+        reason: `${reasonPrefix} ending accent`,
+      });
+    }
+    return cues;
+  };
+
+  if (getActiveAiMode() === "offline") {
+    return buildLocalSfxCues("Offline");
+  }
 
   const maxCues =
     intensity === "subtle"
@@ -6259,19 +6958,28 @@ Voiceover-Synced Placement Rules:
       });
     } catch (audioErr) {
       if (audioPart && (captionTimeline || speechWindowsSummary || pauseGapsSummary)) {
-        response = await generateWithFallback(ai, {
-          task: "editing_decisions",
-          requirements: {
-            requiresAudioInput: false,
-            requiresJson: true,
-          },
-          contents: promptText,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            responseMimeType: "application/json",
-            responseSchema: sfxSchema,
-          },
-        });
+        try {
+          response = await generateWithFallback(ai, {
+            task: "editing_decisions",
+            requirements: {
+              requiresAudioInput: false,
+              requiresJson: true,
+            },
+            contents: promptText,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              responseMimeType: "application/json",
+              responseSchema: sfxSchema,
+            },
+          });
+        } catch (textErr) {
+          if (getActiveAiMode() === "resilient") {
+            return buildLocalSfxCues("Smart Hybrid local fallback");
+          }
+          throw textErr;
+        }
+      } else if (getActiveAiMode() === "resilient") {
+        return buildLocalSfxCues("Smart Hybrid local fallback");
       } else {
         throw audioErr;
       }
@@ -6585,6 +7293,111 @@ async function runAiAutoEditForClip(
   const safeEnd = clamp(Number(clip.endTime) || project.duration, safeStart + 1, project.duration);
   const clipDur = Math.max(1, safeEnd - safeStart);
 
+  const buildLocalAutoEditFromSignals = (
+    signals: ClipMultimodalSignals,
+    reasonTag: string
+  ) => {
+    const decisions: AiEditDecision[] = [];
+    const peak = signals.audioPeaks[0];
+    const cut = signals.sceneCuts[0];
+    const calm = signals.calmWindows[0];
+
+    decisions.push({
+      id: `aed_loc_${Date.now().toString(36)}_0`,
+      type: style === "streamer-reaction" ? "split-screen" : "crop",
+      startTime: Number(safeStart.toFixed(2)),
+      endTime: Number(Math.min(safeEnd, safeStart + Math.min(3.5, clipDur * 0.35)).toFixed(2)),
+      label: style === "streamer-reaction" ? "Split Frame Setup" : "Speaker Center Frame",
+      reason: `${reasonTag} framing from clip style`,
+      signal: "speech",
+      enabled: true,
+      cropMode: style === "streamer-reaction" ? "split" : "fill",
+      splitRatio: 0.42,
+      targetX: 0.5,
+      targetY: 0.42,
+    });
+
+    if (peak) {
+      decisions.push({
+        id: `aed_loc_${Date.now().toString(36)}_1`,
+        type: "punch-in",
+        startTime: Number(clamp(peak.time - 0.2, safeStart, safeEnd - 0.6).toFixed(2)),
+        endTime: Number(clamp(peak.time + 1.4, safeStart + 0.5, safeEnd).toFixed(2)),
+        label: "Audio Peak Punch-In",
+        reason: `Anchored to local RMS peak (${peak.db}dB)`,
+        signal: "audio-peak",
+        enabled: true,
+        zoomScale: 1.24,
+        targetX: 0.5,
+        targetY: 0.4,
+        sfxId: style === "gaming-highlights" ? "boom" : "shocked",
+        impactShake: style !== "viral-podcast",
+      });
+    }
+    if (cut) {
+      decisions.push({
+        id: `aed_loc_${Date.now().toString(36)}_2`,
+        type: "transition",
+        startTime: Number(clamp(cut - 0.15, safeStart, safeEnd - 0.4).toFixed(2)),
+        endTime: Number(clamp(cut + 0.35, safeStart + 0.3, safeEnd).toFixed(2)),
+        label: "Scene Cut Whip",
+        reason: "Anchored to local FFmpeg scene cut",
+        signal: "scene-cut",
+        enabled: true,
+        transitionType: "whip-zoom",
+      });
+    }
+    if (calm) {
+      decisions.push({
+        id: `aed_loc_${Date.now().toString(36)}_3`,
+        type: "unchanged",
+        startTime: Number(clamp(calm.start, safeStart, safeEnd - 0.5).toFixed(2)),
+        endTime: Number(clamp(calm.end, safeStart + 0.4, safeEnd).toFixed(2)),
+        label: "Clean Breathing Room",
+        reason: "Calm window preserved without heavy effects",
+        signal: "calm",
+        enabled: true,
+      });
+    }
+
+    const updatedFields: Partial<ClipCandidate> = {
+      aiEditStyle: style,
+      aiEditDecisions: decisions,
+      cropMode: style === "streamer-reaction" ? "split" : "fill",
+      captionStyle:
+        style === "streamer-reaction"
+          ? "speed-viral"
+          : style === "gaming-highlights"
+          ? "reaction-pop"
+          : "hormozi",
+      captionAnimation:
+        style === "streamer-reaction"
+          ? "blur-slam"
+          : style === "gaming-highlights"
+          ? "zoom-slam"
+          : "word-pop",
+      colorGrade:
+        style === "streamer-reaction"
+          ? "speed-crisp"
+          : style === "gaming-highlights"
+          ? "crisp-punch"
+          : "viral-hdr",
+      beatPulse: true,
+      impactShake: style !== "viral-podcast",
+    };
+
+    return {
+      updatedFields,
+      summary: `${reasonTag} Auto-Edit built ${decisions.length} local signal-anchored timeline decisions.`,
+      decisionsCount: decisions.length,
+    };
+  };
+
+  if (getActiveAiMode() === "offline") {
+    const signals = await extractClipVisualAndAudioSignals(project, safeStart, safeEnd);
+    return buildLocalAutoEditFromSignals(signals, "Offline");
+  }
+
   // Ensure real synced captions exist if project has audio
   let workingCaptions: CaptionBeat[] = Array.isArray(clip.captions) ? [...clip.captions] : [];
   if (workingCaptions.length === 0 && project.hasAudio) {
@@ -6862,20 +7675,29 @@ CRITICAL INSTRUCTIONS:
     });
   } catch (err) {
     if (signals.audioPart && signals.keyframes.length > 0) {
-      response = await generateWithFallback(ai, {
-        task: "editing_decisions",
-        requirements: {
-          requiresVision: true,
-          requiresAudioInput: false,
-          requiresJson: true,
-        },
-        contents: { parts: [...signals.keyframes.map((k) => ({ inlineData: k.inlineData })), { text: promptText }] },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: schema,
-        },
-      });
+      try {
+        response = await generateWithFallback(ai, {
+          task: "editing_decisions",
+          requirements: {
+            requiresVision: true,
+            requiresAudioInput: false,
+            requiresJson: true,
+          },
+          contents: { parts: [...signals.keyframes.map((k) => ({ inlineData: k.inlineData })), { text: promptText }] },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+      } catch (innerErr) {
+        if (getActiveAiMode() === "resilient") {
+          return buildLocalAutoEditFromSignals(signals, "Smart Hybrid fallback");
+        }
+        throw innerErr;
+      }
+    } else if (getActiveAiMode() === "resilient") {
+      return buildLocalAutoEditFromSignals(signals, "Smart Hybrid fallback");
     } else {
       throw err;
     }
@@ -7095,6 +7917,7 @@ CRITICAL INSTRUCTIONS:
     "fade-in",
     "neon-outline",
     "cinematic-neon",
+    "cinematic-glow",
     "none",
   ]);
   const validCapPos = new Set(["bottom", "middle", "top"]);
@@ -7379,7 +8202,7 @@ async function startServer() {
     res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS");
     res.setHeader(
       "Access-Control-Allow-Headers",
-      "Content-Type, Authorization, Range, X-Requested-With"
+      "Content-Type, Authorization, Range, X-Requested-With, X-AI-Model, X-AI-Mode"
     );
     res.setHeader(
       "Access-Control-Expose-Headers",
@@ -7419,10 +8242,25 @@ async function startServer() {
         : typeof req.headers["x-ai-model"] === "string"
         ? req.headers["x-ai-model"]
         : undefined;
-    if (reqModel) {
-      aiModelContext.run(sanitizeAiModel(reqModel), () => next());
+    const reqMode =
+      typeof req.body?.aiMode === "string"
+        ? req.body.aiMode
+        : typeof req.headers["x-ai-mode"] === "string"
+        ? req.headers["x-ai-mode"]
+        : undefined;
+
+    const runWithModel = () => {
+      if (reqModel) {
+        aiModelContext.run(sanitizeAiModel(reqModel), () => next());
+      } else {
+        next();
+      }
+    };
+
+    if (reqMode) {
+      aiModeContext.run(sanitizeAiMode(reqMode), runWithModel);
     } else {
-      next();
+      runWithModel();
     }
   });
 
@@ -7430,10 +8268,20 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get("/api/ai/models", (_req, res) => {
-    const catalog = getPublicModelCatalog();
+  app.get("/api/ai/models", (req, res) => {
+    const mode = sanitizeAiMode(
+      typeof req.query.mode === "string"
+        ? req.query.mode
+        : typeof req.headers["x-ai-mode"] === "string"
+        ? req.headers["x-ai-mode"]
+        : activeAiMode
+    );
+    const catalog = getPublicModelCatalog(mode);
     res.json({
+      selectedMode: mode,
       selectedModel: activeAiModel,
+      activeBestModel: catalog.activeBestModel,
+      modelStatuses: catalog.modelStatuses,
       hasGeminiKey: catalog.providers.hasGeminiKey,
       hasOpenAiKey: catalog.providers.hasOpenAiKey,
       hasGroqKey: catalog.providers.hasGroqKey,
@@ -7444,15 +8292,61 @@ async function startServer() {
 
   app.put("/api/ai/model", (req, res) => {
     const nextModel = sanitizeAiModel(req.body?.model ?? req.body?.aiModel);
-    saveActiveAiModel(nextModel);
-    const catalog = getPublicModelCatalog();
+    const nextMode = req.body?.mode ? sanitizeAiMode(req.body.mode) : activeAiMode;
+    saveAiSettings(nextModel, nextMode);
+    const catalog = getPublicModelCatalog(activeAiMode);
     res.json({
       ok: true,
+      selectedMode: activeAiMode,
       selectedModel: activeAiModel,
+      activeBestModel: catalog.activeBestModel,
+      modelStatuses: catalog.modelStatuses,
       hasGeminiKey: catalog.providers.hasGeminiKey,
       hasOpenAiKey: catalog.providers.hasOpenAiKey,
       hasGroqKey: catalog.providers.hasGroqKey,
+      models: catalog.selectableModels,
     });
+  });
+
+  app.put("/api/ai/mode", (req, res) => {
+    const nextMode = sanitizeAiMode(req.body?.mode ?? req.body?.aiMode);
+    saveAiSettings(activeAiModel, nextMode);
+    const catalog = getPublicModelCatalog(activeAiMode);
+    res.json({
+      ok: true,
+      selectedMode: activeAiMode,
+      selectedModel: activeAiModel,
+      activeBestModel: catalog.activeBestModel,
+      modelStatuses: catalog.modelStatuses,
+      hasGeminiKey: catalog.providers.hasGeminiKey,
+      hasOpenAiKey: catalog.providers.hasOpenAiKey,
+      hasGroqKey: catalog.providers.hasGroqKey,
+      models: catalog.selectableModels,
+      taskRouting: catalog.taskRouting,
+    });
+  });
+
+  app.post("/api/ai/probe", async (req, res) => {
+    const mode = sanitizeAiMode(req.body?.mode ?? activeAiMode);
+    const force = req.body?.force !== false;
+    try {
+      const probe = await probeModelsHealth(force);
+      const catalog = getPublicModelCatalog(mode);
+      res.json({
+        ok: true,
+        probedAt: probe.probedAt,
+        selectedMode: mode,
+        selectedModel: activeAiModel,
+        activeBestModel: catalog.activeBestModel,
+        modelStatuses: catalog.modelStatuses,
+        models: catalog.selectableModels,
+        taskRouting: catalog.taskRouting,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : "Failed to probe AI model availability.",
+      });
+    }
   });
 
   // Auth routes
@@ -7695,6 +8589,7 @@ async function startServer() {
     chunkSize: number;
     filePath: string;
     receivedChunks: Set<number>;
+    allowAudio?: boolean;
     fh?: fs.promises.FileHandle | null;
     metaWriteTimer?: NodeJS.Timeout | null;
   }
@@ -7722,6 +8617,7 @@ async function startServer() {
       sizeBytes: pending.sizeBytes,
       chunkSize: pending.chunkSize,
       filePath: pending.filePath,
+      allowAudio: Boolean(pending.allowAudio),
       receivedChunks: Array.from(pending.receivedChunks),
     });
   }
@@ -7756,6 +8652,7 @@ async function startServer() {
         sizeBytes: number;
         chunkSize?: number;
         filePath: string;
+        allowAudio?: boolean;
         receivedChunks?: number[];
       };
       if (!parsed.filePath || !fs.existsSync(parsed.filePath)) return undefined;
@@ -7766,6 +8663,7 @@ async function startServer() {
         sizeBytes: parsed.sizeBytes,
         chunkSize: parsed.chunkSize || 3 * 1024 * 1024,
         filePath: parsed.filePath,
+        allowAudio: Boolean(parsed.allowAudio),
         receivedChunks: new Set(Array.isArray(parsed.receivedChunks) ? parsed.receivedChunks : []),
       };
       pendingUploads.set(uploadId, restored);
@@ -7805,12 +8703,20 @@ async function startServer() {
     const originalName = String(req.body?.filename || "uploaded-video.mp4");
     const mimeType = String(req.body?.mimeType || "video/mp4");
     const sizeBytes = Number(req.body?.sizeBytes) || 0;
+    const allowAudio = Boolean(req.body?.allowAudio);
     const requestedChunkSize = Number(req.body?.chunkSize) || 3 * 1024 * 1024;
     const chunkSize = clamp(Math.round(requestedChunkSize), 256 * 1024, 8 * 1024 * 1024);
 
-    const allowedExt = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
-    if (!mimeType.startsWith("video/") && !allowedExt.test(originalName)) {
-      res.status(400).json({ error: "Please upload a valid video file (MP4, MOV, WebM, MKV)." });
+    const allowedVideoExt = /\.(mp4|mov|webm|mkv|m4v|avi)$/i;
+    const allowedAudioExt = /\.(mp3|wav|m4a|aac|ogg|flac)$/i;
+    const isVideoOk = mimeType.startsWith("video/") || allowedVideoExt.test(originalName);
+    const isAudioOk = allowAudio && (mimeType.startsWith("audio/") || allowedAudioExt.test(originalName));
+    if (!isVideoOk && !isAudioOk) {
+      res.status(400).json({
+        error: allowAudio
+          ? "Please upload a valid podcast video (MP4, MOV, WebM, MKV) or audio file (MP3, WAV, M4A, AAC, OGG, FLAC)."
+          : "Please upload a valid video file (MP4, MOV, WebM, MKV).",
+      });
       return;
     }
 
@@ -7831,6 +8737,7 @@ async function startServer() {
         sizeBytes,
         chunkSize,
         filePath,
+        allowAudio,
         receivedChunks: new Set(),
         fh,
       };
@@ -7903,17 +8810,19 @@ async function startServer() {
     try {
       const id = `vid_${crypto.randomBytes(5).toString("hex")}`;
       await ensureFastStartMp4(pending.filePath);
-      const meta = await probeVideo(pending.filePath);
+      const meta = await probeVideo(pending.filePath, Boolean(pending.allowAudio));
       const stat = fs.statSync(pending.filePath);
       const projWorkDir = path.join(WORK_DIR, id);
-      const thumbCount = 8;
+      const thumbCount = meta.hasVideo ? 8 : 0;
 
-      const bgFilmstrip = generateFilmstrip(pending.filePath, projWorkDir, meta.duration, thumbCount)
-        .catch(() => undefined)
-        .finally(() => {
-          filmstripPromises.delete(id);
-        });
-      filmstripPromises.set(id, bgFilmstrip);
+      if (meta.hasVideo) {
+        const bgFilmstrip = generateFilmstrip(pending.filePath, projWorkDir, meta.duration, thumbCount)
+          .catch(() => undefined)
+          .finally(() => {
+            filmstripPromises.delete(id);
+          });
+        filmstripPromises.set(id, bgFilmstrip);
+      }
 
       const videoMode: "standard" | "streamer" =
         req.body?.videoMode === "streamer" ? "streamer" : "standard";
@@ -7932,6 +8841,7 @@ async function startServer() {
         width: meta.width,
         height: meta.height,
         fps: meta.fps,
+        hasVideo: meta.hasVideo,
         hasAudio: meta.hasAudio,
         createdAt: new Date().toISOString(),
         sourceUrl: `/api/videos/${id}/source`,
@@ -7942,11 +8852,13 @@ async function startServer() {
 
       projects.set(id, project);
       saveProjects();
-      isBrowserPlayableVideo(pending.filePath)
-        .then((ok) => {
-          if (!ok) return ensurePreviewMp4(id, pending.filePath);
-        })
-        .catch(() => undefined);
+      if (meta.hasVideo) {
+        isBrowserPlayableVideo(pending.filePath)
+          .then((ok) => {
+            if (!ok) return ensurePreviewMp4(id, pending.filePath);
+          })
+          .catch(() => undefined);
+      }
       res.json({ project: toPublicProject(project) });
     } catch (err) {
       try {
@@ -8415,6 +9327,8 @@ async function startServer() {
     const minClips = clamp(Number(req.body?.minClips) || 1, 1, maxClips);
     const aspectRatio = (req.body?.aspectRatio || "9:16") as "9:16" | "1:1" | "16:9";
     const focusTopic = String(req.body?.focusTopic || "").trim();
+    const aiMode =
+      typeof req.body?.aiMode === "string" ? sanitizeAiMode(req.body.aiMode) : getActiveAiMode();
     const aiModel =
       typeof req.body?.aiModel === "string" ? sanitizeAiModel(req.body.aiModel) : activeAiModel;
     const autoApplyAiEdits = req.body?.autoApplyAiEdits !== false;
@@ -8430,13 +9344,19 @@ async function startServer() {
       maxClips,
       aspectRatio,
       focusTopic,
+      aiMode,
       aiModel,
       autoApplyAiEdits,
       autoSfx,
     };
     const job: AnalysisJob = {
       status: "running",
-      stage: "Preparing video analysis...",
+      stage:
+        aiMode === "offline"
+          ? "Preparing offline local clip segmentation..."
+          : aiMode === "pro"
+          ? "Starting Pro AI video analysis..."
+          : "Auto-detecting best available AI model...",
     };
     analysisJobs.set(project.id, job);
 
@@ -8864,6 +9784,69 @@ async function startServer() {
         .map((c) => `[${c.start.toFixed(2)}s-${c.end.toFixed(2)}s] ${c.text}`)
         .join(" | ");
 
+      const runLocalTrim = async (reasonMsg: string) => {
+        let nextStart = currentStart;
+        let nextEnd = currentEnd;
+        if (project.hasAudio) {
+          const wavWinStart = Math.max(0, currentStart - 1.5);
+          const wavWinEnd = Math.min(project.duration, currentEnd + 1.5);
+          const wavWinDur = Math.max(2, wavWinEnd - wavWinStart);
+          const offPath = path.join(projWorkDir, `trim_loc_${Date.now()}.wav`);
+          const fastSeek = Math.max(0, wavWinStart - 2);
+          const fineSeek = wavWinStart - fastSeek;
+          await execFileAsync(FFMPEG_BIN, [
+            "-y",
+            "-ss",
+            fastSeek.toFixed(3),
+            "-i",
+            project.filePath,
+            "-ss",
+            fineSeek.toFixed(3),
+            "-t",
+            wavWinDur.toFixed(3),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            offPath,
+          ]).catch(() => undefined);
+          if (fs.existsSync(offPath)) {
+            const intervals = await detectSpeechIntervals(offPath, wavWinDur);
+            if (intervals.length > 0) {
+              const firstSpeech = wavWinStart + intervals[0].start;
+              const lastSpeech = wavWinStart + intervals[intervals.length - 1].end;
+              const minLen = Math.min(4, project.duration);
+              nextStart = Number(clamp(firstSpeech - 0.15, wavWinStart, Math.max(wavWinStart, wavWinEnd - minLen)).toFixed(2));
+              nextEnd = Number(clamp(lastSpeech + 0.25, Math.min(wavWinEnd, nextStart + minLen), wavWinEnd).toFixed(2));
+            }
+            try {
+              fs.unlinkSync(offPath);
+            } catch {
+              // ignore
+            }
+          }
+        }
+        const existing = project.clips.find((c) => c.id === req.params.clipId);
+        if (existing) {
+          existing.startTime = nextStart;
+          existing.endTime = nextEnd;
+          saveProjects();
+        }
+        res.json({
+          startTime: nextStart,
+          endTime: nextEnd,
+          reason: reasonMsg,
+        });
+      };
+
+      if (getActiveAiMode() === "offline") {
+        await runLocalTrim("Offline acoustic trim tightened leading/trailing silence without AI models.");
+        return;
+      }
+
       const ai = getAiClientOrNull();
       const prompt = `You are a viral short-form video pacing editor.
 Current clip window: ${currentStart.toFixed(2)}s to ${currentEnd.toFixed(2)}s (total video duration: ${project.duration.toFixed(2)}s).
@@ -8889,15 +9872,24 @@ Rules:
         required: ["startTime", "endTime", "reason"],
       };
 
-      const response = await generateWithFallback(ai, {
-        task: "editing_decisions",
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: schema,
-        },
-      });
+      let response;
+      try {
+        response = await generateWithFallback(ai, {
+          task: "editing_decisions",
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+      } catch (trimErr) {
+        if (getActiveAiMode() === "resilient") {
+          await runLocalTrim("Smart Hybrid: AI providers busy — applied local acoustic silence trim.");
+          return;
+        }
+        throw trimErr;
+      }
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         startTime?: number;
@@ -8958,6 +9950,35 @@ Rules:
           ? "Clear actionable takeaway framing ('How to...', '3 mistakes...')"
           : "High-retention viral Shorts/Reels hook energy";
 
+      const buildLocalRewrites = (anglePrefix: string) => {
+        const base = (title || "Viral Clip").replace(/·.*$/, "").trim();
+        return [
+          {
+            title: `${base} (Must Watch)`,
+            hook: hook || `Watch what happens in this ${tone} moment.`,
+            angle: anglePrefix,
+            onScreenBanner: base.toUpperCase().slice(0, 28) || "WATCH THIS",
+          },
+          {
+            title: `Wait Until The End: ${base}`,
+            hook: "Retention hook template created locally.",
+            angle: "Retention Hook",
+            onScreenBanner: "WAIT FOR THE END",
+          },
+          {
+            title: `Why Everyone Talks About ${base}`,
+            hook: "Editable hook copy — customize freely in Studio.",
+            angle: "Curiosity Angle",
+            onScreenBanner: "DON'T MISS THIS",
+          },
+        ];
+      };
+
+      if (getActiveAiMode() === "offline") {
+        res.json({ options: buildLocalRewrites("Offline Template") });
+        return;
+      }
+
       const ai = getAiClientOrNull();
       const prompt = `You are a viral short-form copywriter for YouTube Shorts, Reels, and TikTok.
 Current Title: "${title}"
@@ -8985,15 +10006,24 @@ Generate 3 distinct, scroll-stopping variations. For each option provide:
         },
       };
 
-      const response = await generateWithFallback(ai, {
-        task: "text_generation",
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: schema,
-        },
-      });
+      let response;
+      try {
+        response = await generateWithFallback(ai, {
+          task: "text_generation",
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+      } catch (rwErr) {
+        if (getActiveAiMode() === "resilient") {
+          res.json({ options: buildLocalRewrites("Smart Hybrid Template") });
+          return;
+        }
+        throw rwErr;
+      }
 
       const options = JSON.parse((response.text ?? "[]").trim()) as Array<{
         title: string;
@@ -9031,6 +10061,14 @@ Generate 3 distinct, scroll-stopping variations. For each option provide:
       const beatsList = captions
         .map((b, idx) => `#${idx}: [${b.start.toFixed(2)}s-${b.end.toFixed(2)}s] "${b.text}"`)
         .join("\n");
+
+      if (getActiveAiMode() === "offline") {
+        res.status(400).json({
+          error:
+            "Offline Mode is active (AI models disabled). Use the Studio controls directly, or switch to Normal / Pro mode for AI prompt editing.",
+        });
+        return;
+      }
 
       const ai = getAiClientOrNull();
       const prompt = `You are an AI short-form video editor updating clip settings in KlipCut Studio.
@@ -9114,15 +10152,67 @@ Rules:
         required: ["summary", "captionStyle", "captionMode", "captionAnimation"],
       };
 
-      const response = await generateWithFallback(ai, {
-        task: "editing_decisions",
-        contents: prompt,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: "application/json",
-          responseSchema: schema,
-        },
-      });
+      let response;
+      try {
+        response = await generateWithFallback(ai, {
+          task: "editing_decisions",
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: "application/json",
+            responseSchema: schema,
+          },
+        });
+      } catch (editErr) {
+        if (getActiveAiMode() === "resilient") {
+          const lowerInst = `${mode === "custom" ? instruction : "polish"}`.toLowerCase();
+          const patch: Partial<ClipCandidate> = {
+            captionStyle: lowerInst.includes("speed") || lowerInst.includes("split") || lowerInst.includes("reaction")
+              ? "speed-viral"
+              : lowerInst.includes("clean")
+              ? "clean"
+              : "hormozi",
+            captionMode: lowerInst.includes("single") || lowerInst.includes("hormozi") ? "single-word" : "phrase",
+            captionAnimation: lowerInst.includes("karaoke")
+              ? "karaoke"
+              : lowerInst.includes("blur") || lowerInst.includes("speed") || lowerInst.includes("reaction")
+              ? "blur-slam"
+              : "word-pop",
+            colorGrade: lowerInst.includes("speed") || lowerInst.includes("reaction") ? "speed-crisp" : "viral-hdr",
+            beatPulse: true,
+          };
+          if (lowerInst.includes("split") || lowerInst.includes("reaction")) {
+            patch.cropMode = "split";
+            patch.captionPosition = "middle";
+            patch.sharpness = 65;
+            patch.impactShake = true;
+            patch.impactFlash = true;
+          }
+          if (lowerInst.includes("busted")) {
+            patch.endingEffect = "busted";
+          } else if (lowerInst.includes("wasted")) {
+            patch.endingEffect = "wasted";
+          }
+          if (lowerInst.includes("square") || lowerInst.includes("1:1")) {
+            patch.aspectRatio = "1:1";
+          }
+          if (lowerInst.includes("white") || lowerInst.includes("banner") || lowerInst.includes("hook") || mode === "polish") {
+            patch.onScreenTextEnabled = true;
+            patch.onScreenTextStyle = "white-box";
+          }
+          const existing = project.clips.find((c) => c.id === req.params.clipId);
+          if (existing) {
+            Object.assign(existing, patch);
+            saveProjects();
+          }
+          res.json({
+            summary: "Smart Hybrid: AI providers busy — applied local rule-based clip styling.",
+            patch,
+          });
+          return;
+        }
+        throw editErr;
+      }
 
       const raw = JSON.parse((response.text ?? "{}").trim()) as Record<string, unknown>;
       const validStyles = [
@@ -9159,6 +10249,7 @@ Rules:
         "fade-in",
         "neon-outline",
         "cinematic-neon",
+        "cinematic-glow",
         "none",
       ] as const;
       const validPos = ["bottom", "middle", "top"] as const;
@@ -9410,6 +10501,7 @@ Rules:
       captionPosition = "bottom",
       captionSize = "md",
       neonOutlineConfig,
+      cinematicGlowConfig,
       onScreenTextEnabled = false,
       onScreenTextStyle = "white-box",
       onScreenTextAnimation = "none",
@@ -9500,12 +10592,14 @@ Rules:
         | "ae-drip-glow"
         | "neon-outline"
         | "cinematic-neon"
+        | "cinematic-glow"
         | "none";
       captionMode?: "phrase" | "single-word";
       captionOffset?: number;
       captionPosition?: "bottom" | "middle" | "top";
       captionSize?: "sm" | "md" | "lg";
       neonOutlineConfig?: NeonOutlineConfig;
+      cinematicGlowConfig?: CinematicGlowConfig;
       onScreenTextEnabled?: boolean;
       onScreenTextStyle?:
         | "white-box"
@@ -9601,7 +10695,8 @@ Rules:
     const hasCaptions =
       (captionStyle !== "none" ||
         captionAnimation === "neon-outline" ||
-        captionAnimation === "cinematic-neon") &&
+        captionAnimation === "cinematic-neon" ||
+        captionAnimation === "cinematic-glow") &&
       Array.isArray(captions) &&
       captions.length > 0;
     const hasOnScreen =
@@ -9655,6 +10750,7 @@ Rules:
           position: captionPosition,
           size: captionSize,
           neonOutlineConfig,
+          cinematicGlowConfig,
           clipStart: safeStart,
           clipEnd: safeEnd,
           captions,
@@ -9722,12 +10818,93 @@ Rules:
         args.push("-stream_loop", "-1", "-t", (clipDur + 1).toFixed(3), "-i", secondaryProj.filePath);
       }
 
+      const hammerAssetPath = path.resolve(
+        typeof import.meta.dirname === "string" ? import.meta.dirname : process.cwd(),
+        "public/assets/cinematic-glow-hammer.png"
+      );
+      const cgResolved =
+        captionAnimation === "cinematic-glow" && hasCaptions
+          ? resolveCinematicGlowConfig(cinematicGlowConfig)
+          : null;
+      const hammerWindows = (() => {
+        if (!cgResolved || !cgResolved.lightningGraphicEnabled || !fs.existsSync(hammerAssetPath)) {
+          return [];
+        }
+        const splitYRatio = cropMode === "split" ? clamp(safeSplitRatio, 0.25, 0.75) : undefined;
+        const customSplitY =
+          typeof splitYRatio === "number" && captionPosition === "middle"
+            ? Math.round(outH * splitYRatio)
+            : null;
+        const centerX = Math.round(outW / 2);
+        const capOffset = Number(captionOffset) || 0;
+        const out: Array<{
+          x: number;
+          y: number;
+          sizePx: number;
+          fadeInStart: number;
+          fadeInEnd: number;
+          fadeOutStart: number;
+          fadeOutEnd: number;
+        }> = [];
+        for (const beat of captions) {
+          const adjStart = beat.start + capOffset;
+          const adjEnd = beat.end + capOffset;
+          if (adjEnd <= safeStart || adjStart >= safeEnd) continue;
+          const { line1, line2 } = splitBeatIntoTwoLines(beat);
+          if (!line1 && !line2) continue;
+          const metrics = computeCinematicGlowMetrics({
+            width: outW,
+            height: outH,
+            cfg: cgResolved,
+            captionSize,
+            line1,
+            line2,
+          });
+          const tl = getCinematicGlowTimeline({
+            beatStart: adjStart,
+            beatEnd: adjEnd,
+            words: beat.words,
+            l1Lines: metrics.l1Lines,
+            l2Lines: metrics.l2Lines,
+            cfg: cgResolved,
+          });
+          const relStart = adjStart - safeStart;
+          const sIn = relStart + tl.hammerStartSec;
+          const eIn = relStart + tl.hammerEndSec;
+          const sOut = relStart + tl.exitStart;
+          const eOut = relStart + tl.exitEnd;
+          if (eOut <= 0 || sIn >= clipDur) continue;
+          const groupCenterY =
+            captionPosition === "top"
+              ? Math.round(outH * 0.12 + metrics.totalHeight / 2)
+              : captionPosition === "bottom"
+              ? Math.round(outH - outH * 0.12 - metrics.totalHeight / 2)
+              : customSplitY ?? Math.round(outH / 2);
+          const sizePx = even(clamp(Math.round(metrics.hammerSizePx), 16, Math.round(Math.min(outW, outH) * 0.6)));
+          out.push({
+            x: Math.round(centerX + metrics.hammerCenterOffsetX - sizePx / 2),
+            y: Math.round(groupCenterY + metrics.hammerCenterOffsetY - sizePx / 2),
+            sizePx,
+            fadeInStart: sIn,
+            fadeInEnd: Math.max(sIn + 0.04, eIn),
+            fadeOutStart: Math.max(eIn + 0.02, sOut),
+            fadeOutEnd: Math.max(sOut + 0.04, eOut),
+          });
+        }
+        return out.slice(0, 18);
+      })();
+
+      const useHammerOverlay = hammerWindows.length > 0;
       const baseInputCount = hasSecondaryInput && secondaryProj ? 2 : 1;
       const wmInputIdx = wmPath ? baseInputCount : -1;
       if (wmPath) {
         args.push("-i", wmPath);
       }
-      const sfxInputStart = baseInputCount + (wmPath ? 1 : 0);
+      const hammerInputIdx = useHammerOverlay ? baseInputCount + (wmPath ? 1 : 0) : -1;
+      if (useHammerOverlay) {
+        args.push("-loop", "1", "-t", (clipDur + 0.5).toFixed(3), "-i", hammerAssetPath);
+      }
+      const sfxInputStart = baseInputCount + (wmPath ? 1 : 0) + (useHammerOverlay ? 1 : 0);
       for (const sfx of activeSfxCues) {
         args.push("-i", sfx.sfxPath);
       }
@@ -9780,28 +10957,74 @@ Rules:
         ? `,ass='${escapedAss}'${escapedFontsDir ? `:fontsdir='${escapedFontsDir}'` : ""}`
         : "";
 
+      const buildHammerOverlayStage = (inLabel: string, outLabel: string): string => {
+        if (!useHammerOverlay || hammerInputIdx < 0) return "";
+        const refWin = hammerWindows[0];
+        const alphaTerms = hammerWindows.map((hw) => {
+          const inSpan = Math.max(0.04, hw.fadeInEnd - hw.fadeInStart);
+          const outSpan = Math.max(0.04, hw.fadeOutEnd - hw.fadeOutStart);
+          return `if(between(T\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,min(1\\,max(0\\,(T-${hw.fadeInStart.toFixed(3)})/${inSpan.toFixed(3)}))*min(1\\,max(0\\,(${hw.fadeOutEnd.toFixed(3)}-T)/${outSpan.toFixed(3)}))\\,0)`;
+        });
+        const alphaExpr =
+          alphaTerms.length === 1 ? alphaTerms[0] : `min(1\\,${alphaTerms.join("+")})`;
+        const xTerms =
+          hammerWindows.length <= 1
+            ? `${refWin.x}`
+            : hammerWindows
+                .slice(1)
+                .reduce(
+                  (acc, hw) =>
+                    `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.x}\\,${acc})`,
+                  `${refWin.x}`
+                );
+        const yTerms =
+          hammerWindows.length <= 1
+            ? `${refWin.y}`
+            : hammerWindows
+                .slice(1)
+                .reduce(
+                  (acc, hw) =>
+                    `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.y}\\,${acc})`,
+                  `${refWin.y}`
+                );
+        const enableExpr = hammerWindows
+          .map((hw) => `between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})`)
+          .join("+");
+        return `;[${hammerInputIdx}:v]fps=${targetExportFps},setpts=PTS-STARTPTS,scale=${refWin.sizePx}:${refWin.sizePx},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${alphaExpr})'[hm_ov];[${inLabel}][hm_ov]overlay=x='${xTerms}':y='${yTerms}':enable='${enableExpr}':eof_action=pass,format=yuv420p[${outLabel}]`;
+      };
+
       const applyWatermarkAndSubs = (baseChainWithOutLabel: string, baseLabel: string): string => {
-        if (!wmPath || wmInputIdx < 0 || !safeWatermark) {
+        if ((!wmPath || wmInputIdx < 0 || !safeWatermark) && !useHammerOverlay) {
           return `${baseChainWithOutLabel}`;
         }
-        const wmW = even(clamp(Math.round(outW * 0.18 * safeWatermark.scale), 32, Math.round(outW * 0.72)));
-        const margin = Math.round(Math.min(outW, outH) * 0.045);
-        const pos = safeWatermark.position;
-        const overlayCoords =
-          pos === "top-left"
-            ? `${margin}:${margin}`
-            : pos === "top-right"
-            ? `W-w-${margin}:${margin}`
-            : pos === "bottom-left"
-            ? `${margin}:H-h-${margin}`
-            : pos === "center"
-            ? `(W-w)/2:(H-h)/2`
-            : `W-w-${margin}:H-h-${margin}`;
-        const alphaFilter =
-          safeWatermark.opacity < 0.99
-            ? `,format=rgba,colorchannelmixer=aa=${safeWatermark.opacity.toFixed(2)}`
-            : ",format=rgba";
-        return `${baseChainWithOutLabel};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${baseLabel}][wm]overlay=${overlayCoords},format=yuv420p${subSuffix}[vout]`;
+        let chain = baseChainWithOutLabel;
+        let curLabel = baseLabel;
+        if (wmPath && wmInputIdx >= 0 && safeWatermark) {
+          const wmW = even(clamp(Math.round(outW * 0.18 * safeWatermark.scale), 32, Math.round(outW * 0.72)));
+          const margin = Math.round(Math.min(outW, outH) * 0.045);
+          const pos = safeWatermark.position;
+          const overlayCoords =
+            pos === "top-left"
+              ? `${margin}:${margin}`
+              : pos === "top-right"
+              ? `W-w-${margin}:${margin}`
+              : pos === "bottom-left"
+              ? `${margin}:H-h-${margin}`
+              : pos === "center"
+              ? `(W-w)/2:(H-h)/2`
+              : `W-w-${margin}:H-h-${margin}`;
+          const alphaFilter =
+            safeWatermark.opacity < 0.99
+              ? `,format=rgba,colorchannelmixer=aa=${safeWatermark.opacity.toFixed(2)}`
+              : ",format=rgba";
+          chain = `${chain};[${wmInputIdx}:v]scale=${wmW}:-1${alphaFilter}[wm];[${curLabel}][wm]overlay=${overlayCoords},format=yuv420p[vwm]`;
+          curLabel = "vwm";
+        }
+        if (useHammerOverlay) {
+          chain = `${chain}${buildHammerOverlayStage(curLabel, "vhm")}`;
+          curLabel = "vhm";
+        }
+        return `${chain};[${curLabel}]format=yuv420p${subSuffix}[vout]`;
       };
 
       const targetExportFps = Math.round(clamp(project.fps || 30, 24, 60));
@@ -9913,7 +11136,7 @@ Rules:
         }
 
         const compositeChain = `[0:v]${trim0},split=2[main_raw][alt_raw];${mainFramingChain};${altFramingChain};[vmain][valt]overlay=0:0:enable='${altEnableExpr}'${fxChain}`;
-        if (wmPath) {
+        if (wmPath || useHammerOverlay) {
           videoFilterGraph = applyWatermarkAndSubs(`${compositeChain}[vbase]`, "vbase");
         } else {
           videoFilterGraph = `${compositeChain}${subSuffix}[vout]`;
@@ -9939,7 +11162,7 @@ Rules:
               botH,
               splitBottomCrop
             ) + buildPaneZoomSuffix("bottom", outW, botH);
-          if (wmPath) {
+          if (wmPath || useHammerOverlay) {
             videoFilterGraph = applyWatermarkAndSubs(
               `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
               "vbase"
@@ -9951,7 +11174,7 @@ Rules:
           const botCropFilter =
             computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop) +
             buildPaneZoomSuffix("bottom", outW, botH);
-          if (wmPath) {
+          if (wmPath || useHammerOverlay) {
             videoFilterGraph = applyWatermarkAndSubs(
               `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}[vbase]`,
               "vbase"
@@ -9967,7 +11190,7 @@ Rules:
           outW,
           outH
         );
-        if (wmPath) {
+        if (wmPath || useHammerOverlay) {
           videoFilterGraph = applyWatermarkAndSubs(
             `[0:v]${trim0},split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p${fxChain}[vbase]`,
             "vbase"
@@ -9983,7 +11206,7 @@ Rules:
           outH,
           focusX
         );
-        if (wmPath) {
+        if (wmPath || useHammerOverlay) {
           videoFilterGraph = applyWatermarkAndSubs(
             `[0:v]${trim0},${cropFilter}${fxChain}[vbase]`,
             "vbase"
@@ -10287,6 +11510,30 @@ Rules:
       saveProjects();
     }
     res.json({ project: toPublicProject(project) });
+  });
+
+  registerPodcastRoutes(app, {
+    WORK_ROOT,
+    WORK_DIR,
+    EXPORT_DIR,
+    FFMPEG_BIN,
+    FFPROBE_BIN,
+    getFontsDir: () => RESOLVED_FONTS_DIR,
+    ensureFfmpegFonts,
+    projects,
+    exportsList,
+    saveProjects,
+    saveExports,
+    resolveRequestAuth,
+    streamFileWithRange,
+    getOutputDimensions,
+    analyzeWavSpeechEnvelope,
+    runTaskWithFallback,
+    getActiveAiMode,
+    getAiClientOrNull,
+    sanitizeAiMode,
+    clamp,
+    execFileAsync,
   });
 
   // Always return JSON for /api errors (never Express default HTML error pages)

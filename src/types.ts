@@ -32,6 +32,7 @@ export type CaptionAnimation =
   | 'typewriter'
   | 'neon-outline'
   | 'cinematic-neon'
+  | 'cinematic-glow'
   | 'none';
 export type CaptionMode = 'phrase' | 'single-word';
 export type CaptionPosition = 'bottom' | 'middle' | 'top';
@@ -168,6 +169,80 @@ export interface NeonOutlineConfig {
   backdropIntensity?: number; // 0.2 to 1.0 (default 0.78)
 }
 
+export type CinematicGlowPresetId =
+  | 'emerald-cinematic'
+  | 'electric-thunder'
+  | 'purple-monster';
+
+export type CinematicGlowFontFamily =
+  | 'Poppins'
+  | 'Bebas Neue'
+  | 'Barlow Condensed'
+  | 'Metal Mania'
+  | 'Pirata One'
+  | 'New Rocker'
+  | 'Cinzel Decorative'
+  | 'Liberation Sans'
+  | 'Noto Sans';
+
+export type CinematicGlowFontWeight = 'medium' | 'semibold' | 'bold' | 'extrabold';
+
+export type CinematicGlowTimingCurve = 'linear' | 'ease-out' | 'ease-in-out';
+
+export interface CinematicGlowConfig {
+  presetId?: CinematicGlowPresetId;
+  // Font
+  line1FontFamily?: CinematicGlowFontFamily;
+  line2FontFamily?: CinematicGlowFontFamily;
+  fontWeight?: CinematicGlowFontWeight;
+  fontSize?: number; // global scale multiplier 0.65 to 1.65 (default ~1.0)
+  line1Size?: number; // line 1 multiplier 0.6 to 1.5
+  line2Size?: number; // line 2 multiplier 0.6 to 1.8
+  letterSpacing?: number; // em (-0.02 to 0.25)
+  lineSpacing?: number; // px at 1080p ref (-6 to 36)
+  uppercase?: boolean; // default true
+  // Glow
+  glowEnabled?: boolean;
+  separateGlowPerLine?: boolean;
+  glowColor?: string;
+  line1GlowColor?: string;
+  line2GlowColor?: string;
+  glowIntensity?: number; // 0 to 2.2
+  glowRadius?: number; // px at 1080p ref (0 to 36)
+  glowSpread?: number; // 0.3 to 2.0
+  glowOpacity?: number; // 0 to 1.0
+  glowBlur?: number; // px at 1080p ref (0 to 32)
+  // Shadow
+  shadowEnabled?: boolean;
+  shadowColor?: string;
+  shadowOpacity?: number; // 0 to 1.0
+  shadowBlur?: number; // px at 1080p ref (0 to 24)
+  shadowOffsetX?: number; // px at 1080p ref (-16 to 16)
+  shadowOffsetY?: number; // px at 1080p ref (-16 to 16)
+  // Stroke
+  strokeEnabled?: boolean;
+  strokeColor?: string;
+  strokeThickness?: number; // px at 1080p ref (0 to 6)
+  strokeOpacity?: number; // 0 to 1.0
+  // Animation
+  wordRevealSpeed?: number; // 0.4 to 2.2
+  entranceDuration?: number; // seconds per word entrance (0.08 to 0.8)
+  exitDuration?: number; // seconds fade-out (0.1 to 0.9)
+  glowTransitionSpeed?: number; // 0.4 to 2.0
+  animationTiming?: CinematicGlowTimingCurve;
+  holdDuration?: number; // seconds target hold (0.15 to 2.5)
+  lightningGraphicEnabled?: boolean; // optional Stormbreaker/lightning graphic
+  lightningGraphicScale?: number; // 0.5 to 1.8
+  lightningGraphicOffsetX?: number; // px at 1080p ref (-80 to 80)
+  lightningGraphicOffsetY?: number; // px at 1080p ref (-80 to 80)
+  // Color
+  mainTextColor?: string;
+  secondaryTextColor?: string;
+  line1Color?: string;
+  line2Color?: string;
+  wordColors?: Record<string, string>; // key `${beatId}:${lineNum}:${wordIdx}` -> #RRGGBB
+}
+
 export interface ScoreBreakdown {
   hook: number;
   flow: number;
@@ -290,6 +365,7 @@ export interface ClipCandidate {
   captionStyle: CaptionStyle;
   captionAnimation?: CaptionAnimation;
   neonOutlineConfig?: NeonOutlineConfig;
+  cinematicGlowConfig?: CinematicGlowConfig;
   captionMode?: CaptionMode;
   captionOffset?: number;
   captionPosition: CaptionPosition;
@@ -322,18 +398,33 @@ export interface TranscriptLine {
 
 export type VideoMode = 'standard' | 'streamer';
 
+export type AiExecutionMode = 'normal' | 'pro' | 'offline' | 'resilient';
+
+export type AiModelLiveStatus =
+  | 'available'
+  | 'untested'
+  | 'limit_hit'
+  | 'overloaded'
+  | 'unavailable';
+
 export interface AiModelOption {
   id: string;
   label: string;
   provider: 'auto' | 'gemini' | 'openai' | 'groq';
   description: string;
   supportsAudio: boolean;
+  tier?: 'flagship' | 'fast' | 'specialized';
+  status?: AiModelLiveStatus;
+  cooldownRemainingSec?: number;
+  limitHit?: boolean;
 }
 
 export interface AiProviderStatus {
   hasGeminiKey: boolean;
   hasOpenAiKey?: boolean;
   hasGroqKey?: boolean;
+  activeBestModel?: string | null;
+  probedAt?: string;
 }
 
 export interface AnalysisSettings {
@@ -346,6 +437,7 @@ export interface AnalysisSettings {
   maxClips: number;
   aspectRatio: AspectRatio;
   focusTopic: string;
+  aiMode?: AiExecutionMode;
   aiModel?: string;
   autoApplyAiEdits?: boolean;
   autoSfx?: boolean;
@@ -361,6 +453,7 @@ export interface VideoProject {
   width: number;
   height: number;
   fps: number;
+  hasVideo?: boolean;
   hasAudio: boolean;
   createdAt: string;
   sourceUrl: string;
@@ -416,6 +509,7 @@ export interface ClipPresetSettings {
   captionStyle: CaptionStyle;
   captionAnimation?: CaptionAnimation;
   neonOutlineConfig?: NeonOutlineConfig;
+  cinematicGlowConfig?: CinematicGlowConfig;
   captionMode?: CaptionMode;
   captionOffset?: number;
   captionPosition: CaptionPosition;
@@ -452,5 +546,209 @@ export interface UserSavedData {
   selectedUploadPresetId?: string;
   updatedAt?: string;
 }
+
+// ---------- Podcast Studio Types ----------
+
+export type PodcastCameraShotType =
+  | 'single-closeup'
+  | 'two-speaker'
+  | 'alternating'
+  | 'full-frame';
+
+export type PodcastTransitionType = 'cut' | 'crossfade' | 'zoom-in';
+
+export type PodcastCutoutQuality = 'fast' | 'balanced' | 'ultra';
+
+export interface PodcastSpeakerCutoutConfig {
+  backgroundRemoval: boolean;
+  backgroundColor: string; // default '#000000'
+  backgroundBlur: number; // 0 to 24 px when bg removal is off or translucent
+  subjectScale: number; // 0.65 to 1.85
+  subjectOffsetX: number; // -0.35 to 0.35 normalized width
+  subjectOffsetY: number; // -0.35 to 0.35 normalized height
+  cropLeft: number; // 0 to 0.35
+  cropRight: number; // 0 to 0.35
+  cropTop: number; // 0 to 0.35
+  cropBottom: number; // 0 to 0.35
+  edgeRefinement: number; // 0 to 1.0 (threshold tightening + soft feather)
+  edgeFeather: number; // 0 to 12 px
+  shadowEnabled: boolean;
+  shadowOpacity: number; // 0 to 1
+  shadowBlur: number; // 0 to 36 px
+  outlineEnabled: boolean;
+  outlineColor: string; // hex
+  outlineWidth: number; // 0 to 8 px
+  quality: PodcastCutoutQuality;
+}
+
+export interface PodcastSpeaker {
+  id: string; // 'spk_1', 'spk_2', 'spk_3'
+  label: string; // e.g. 'Speaker 1' or custom name
+  role?: string; // e.g. 'Host', 'Guest'
+  accentColor: string;
+  avatarUrl?: string;
+  // Normalized anchor center in source video [0..1]
+  regionX: number;
+  regionY: number;
+  regionZoom: number; // 1.0 to 3.2 close-up framing zoom
+  cutout: PodcastSpeakerCutoutConfig;
+}
+
+export interface PodcastDialogueTurn {
+  id: string;
+  speakerId: string;
+  start: number;
+  end: number;
+  text: string;
+  emphasisWord?: string;
+  words: CaptionWord[];
+  confidence?: number;
+}
+
+export interface PodcastShotSegment {
+  id: string;
+  start: number;
+  end: number;
+  shotType: PodcastCameraShotType;
+  primarySpeakerId: string;
+  secondarySpeakerId?: string;
+  transition: PodcastTransitionType;
+  transitionDuration: number; // seconds 0 to 0.6
+  twoPersonLayout?: 'stacked' | 'side-by-side';
+}
+
+export type PodcastBrollSourceType = 'suggested' | 'uploaded' | 'stock' | 'ai-image';
+
+export interface PodcastBrollItem {
+  id: string;
+  start: number;
+  end: number;
+  topic: string;
+  query: string;
+  reason: string;
+  sourceType: PodcastBrollSourceType;
+  mediaUrl?: string; // local server URL or uploaded B-roll path
+  mediaKind?: 'video' | 'image';
+  previewThumbUrl?: string;
+  stockProvider?: string;
+  attribution?: string;
+  transitionDuration: number; // 0.15 to 0.6s
+  enabled: boolean;
+}
+
+export type PodcastHighlightAnimation =
+  | 'karaoke-color'
+  | 'karaoke-pop'
+  | 'karaoke-glow'
+  | 'word-fill';
+
+export type PodcastSubtitleFontFamily =
+  | 'Noto Sans'
+  | 'Poppins'
+  | 'Bebas Neue'
+  | 'Barlow Condensed'
+  | 'Liberation Sans'
+  | 'Liberation Serif';
+
+export interface PodcastSubtitleConfig {
+  enabled: boolean;
+  fontFamily: PodcastSubtitleFontFamily;
+  fontSize: number; // 34 to 84 (at 1080p ref, default 54)
+  fontWeight: 'medium' | 'semibold' | 'bold' | 'extrabold';
+  bold: boolean;
+  letterSpacing: number; // -0.02 to 0.18 em
+  lineSpacing: number; // 0.9 to 1.45 line height multiplier
+  uppercase: boolean;
+  mainTextColor: string; // default '#FFFFFF'
+  activeWordColor: string; // default '#FACC15' (yellow)
+  secondaryHighlightColor: string; // default '#22C55E' (green)
+  karaokeEnabled: boolean;
+  highlightSpeed: number; // 0.6 to 1.5
+  timingOffsetSec: number; // -0.5 to 0.5
+  highlightAnimation: PodcastHighlightAnimation;
+  verticalPosPct: number; // 12 to 90 (default 78)
+  horizontalAlign: 'left' | 'center' | 'right';
+  maxWidthPct: number; // 55 to 94 (default 84)
+  safeMarginPx: number; // 24 to 120 (at 1080p ref, default 64)
+  maxLines: 1 | 2;
+  shadowEnabled: boolean;
+  shadowColor: string;
+  shadowOpacity: number;
+  shadowBlur: number;
+  strokeEnabled: boolean;
+  strokeColor: string;
+  strokeWidth: number;
+  glowEnabled: boolean;
+  glowColor: string;
+  glowIntensity: number;
+  backgroundOpacity: number; // default 0 (no unnecessary box)
+  backgroundColor: string;
+}
+
+export type PodcastWatermarkPlacement =
+  | 'above-subtitles'
+  | 'below-subtitles'
+  | 'bottom-center'
+  | 'top-left'
+  | 'top-right'
+  | 'bottom-left'
+  | 'bottom-right';
+
+export interface PodcastWatermarkConfig {
+  enabled: boolean;
+  podcastName: string;
+  watermarkText: string;
+  socialHandle: string;
+  logoDataUrl?: string;
+  color: string;
+  size: number; // 0.6 to 1.8
+  opacity: number; // 0.1 to 1.0
+  position: PodcastWatermarkPlacement;
+}
+
+export interface PodcastBrandingPreset {
+  id: string;
+  name: string;
+  createdAt: string;
+  watermark: PodcastWatermarkConfig;
+}
+
+export interface PodcastFxTrackConfig {
+  backgroundColor: string; // '#000000' default
+  studioVignette: number; // 0 to 1
+  cameraAutoEdit: boolean;
+  audioGain: number; // 0.2 to 2.0 (default 1.0)
+  audioMuted: boolean;
+}
+
+export interface PodcastShortProject {
+  id: string;
+  title: string;
+  reason: string;
+  viralityScore: number;
+  startTime: number;
+  endTime: number;
+  aspectRatio: AspectRatio;
+  fps: 24 | 30 | 60;
+  quality: ExportQuality;
+  shots: PodcastShotSegment[];
+  broll: PodcastBrollItem[];
+  dialogue: PodcastDialogueTurn[];
+  subtitles: PodcastSubtitleConfig;
+  watermark: PodcastWatermarkConfig;
+  fx: PodcastFxTrackConfig;
+}
+
+export interface PodcastWorkspaceSession {
+  projectId: string;
+  speakers: PodcastSpeaker[];
+  fullDialogue: PodcastDialogueTurn[];
+  shorts: PodcastShortProject[];
+  activeShortId: string | null;
+  waveformPeaks: number[]; // normalized [0..1] amplitude envelope
+  analyzedAt?: string;
+  notes?: string;
+}
+
 
 

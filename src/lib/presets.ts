@@ -33,6 +33,14 @@ export function extractPresetSettingsFromClip(
     captionStyle: clip.captionStyle,
     captionAnimation: clip.captionAnimation,
     neonOutlineConfig: clip.neonOutlineConfig ? { ...clip.neonOutlineConfig } : undefined,
+    cinematicGlowConfig: clip.cinematicGlowConfig
+      ? {
+          ...clip.cinematicGlowConfig,
+          wordColors: clip.cinematicGlowConfig.wordColors
+            ? { ...clip.cinematicGlowConfig.wordColors }
+            : undefined,
+        }
+      : undefined,
     captionMode: clip.captionMode,
     captionOffset: clip.captionOffset,
     captionPosition: clip.captionPosition,
@@ -84,6 +92,14 @@ export function applyPresetSettingsToClip(
     captionStyle: settings.captionStyle,
     captionAnimation: settings.captionAnimation,
     neonOutlineConfig: settings.neonOutlineConfig ? { ...settings.neonOutlineConfig } : undefined,
+    cinematicGlowConfig: settings.cinematicGlowConfig
+      ? {
+          ...settings.cinematicGlowConfig,
+          wordColors: settings.cinematicGlowConfig.wordColors
+            ? { ...settings.cinematicGlowConfig.wordColors }
+            : undefined,
+        }
+      : undefined,
     captionMode: settings.captionMode,
     captionOffset: settings.captionOffset,
     captionPosition: settings.captionPosition,

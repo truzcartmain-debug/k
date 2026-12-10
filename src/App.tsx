@@ -7,11 +7,13 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { TopBar, WorkspaceTab } from './components/TopBar';
 import { UploadWorkspace } from './components/UploadWorkspace';
 import { StudioWorkspace } from './components/StudioWorkspace';
+import { PodcastStudioWorkspace } from './components/PodcastStudioWorkspace';
 import { TranscriptView } from './components/TranscriptView';
 import { ExportsView } from './components/ExportsView';
 import { AuthModal } from './components/AuthModal';
 import {
   AiEditStyle,
+  AiExecutionMode,
   AiModelOption,
   AiProviderStatus,
   AiRewriteOption,
@@ -36,6 +38,7 @@ import {
   getAuthHeaders,
   setAuthToken,
   setMediaToken,
+  setSelectedAiModeHeader,
   setSelectedAiModelHeader,
 } from './lib/api';
 import {
@@ -161,17 +164,24 @@ export default function App() {
 
   const [settings, setSettings] = useState<AnalysisSettings>(() => {
     let savedModel = 'auto';
+    let savedMode: AiExecutionMode = 'normal';
     try {
       const rawSaved = localStorage.getItem('klipcut_ai_model') || 'auto';
       savedModel = rawSaved.startsWith('openrouter:')
         ? 'auto'
-        : rawSaved === 'gemini-3.1-flash-lite'
-          ? 'gemini-3.8-flash'
+        : rawSaved === 'gemini-3.1-flash-lite' || rawSaved === 'gemini-3.8-flash'
+          ? 'gemini-3.5-flash-lite'
           : rawSaved;
+      const rawMode = localStorage.getItem('klipcut_ai_mode');
+      if (rawMode === 'pro' || rawMode === 'offline' || rawMode === 'resilient' || rawMode === 'normal') {
+        savedMode = rawMode;
+      }
     } catch {
       savedModel = 'auto';
+      savedMode = 'normal';
     }
     setSelectedAiModelHeader(savedModel);
+    setSelectedAiModeHeader(savedMode);
     return {
       videoMode: 'standard',
       targetDuration: 'auto',
@@ -181,6 +191,7 @@ export default function App() {
       maxClips: 5,
       aspectRatio: '9:16',
       focusTopic: '',
+      aiMode: savedMode,
       aiModel: savedModel,
       autoApplyAiEdits: true,
       autoSfx: true,
@@ -189,9 +200,9 @@ export default function App() {
   const [aiModels, setAiModels] = useState<AiModelOption[]>([
     {
       id: 'auto',
-      label: 'Auto (Best Available)',
+      label: 'Auto (Best Non-Limited AI)',
       provider: 'auto',
-      description: 'Automatically picks the best Gemini model',
+      description: 'Auto-detects models whose limit is not hit and selects the best available one',
       supportsAudio: true,
     },
     {
@@ -200,18 +211,22 @@ export default function App() {
       provider: 'gemini',
       description: 'Fast multimodal video, audio & caption alignment via Gemini API',
       supportsAudio: true,
+      tier: 'flagship',
     },
     {
-      id: 'gemini-3.8-flash',
-      label: 'Gemini 3.8 Flash',
+      id: 'gemini-3.5-flash-lite',
+      label: 'Gemini 3.5 Flash Lite',
       provider: 'gemini',
-      description: 'Fast multimodal Gemini 3.8 Flash model for rapid edits',
+      description: 'Fast high-quota Gemini Flash Lite with multimodal vision, audio & JSON',
       supportsAudio: true,
+      tier: 'fast',
     },
   ]);
   const [aiProviderStatus, setAiProviderStatus] = useState<AiProviderStatus>({
     hasGeminiKey: false,
+    activeBestModel: null,
   });
+  const [probingModels, setProbingModels] = useState(false);
   const [autoAnalyze, setAutoAnalyze] = useState(true);
 
   const [uploadProgress, setUploadProgress] = useState<{
@@ -275,6 +290,117 @@ export default function App() {
     [authUser, queueUserDataSync]
   );
 
+  const refreshAiModelsCatalog = useCallback(async (modeOverride?: AiExecutionMode) => {
+    try {
+      const targetMode = modeOverride || settings.aiMode || 'normal';
+      const res = await apiFetch(`/api/ai/models?mode=${encodeURIComponent(targetMode)}`);
+      const data = await safeParseJson<{
+        selectedMode?: AiExecutionMode;
+        selectedModel?: string;
+        activeBestModel?: string | null;
+        hasGeminiKey?: boolean;
+        hasOpenAiKey?: boolean;
+        hasGroqKey?: boolean;
+        models?: AiModelOption[];
+      }>(res);
+      if (Array.isArray(data.models) && data.models.length > 0) {
+        setAiModels(data.models);
+      }
+      setAiProviderStatus((prev) => ({
+        ...prev,
+        hasGeminiKey: Boolean(data.hasGeminiKey),
+        hasOpenAiKey: Boolean(data.hasOpenAiKey),
+        hasGroqKey: Boolean(data.hasGroqKey),
+        activeBestModel: data.activeBestModel ?? null,
+      }));
+    } catch {
+      // ignore catalog refresh failure
+    }
+  }, [settings.aiMode]);
+
+  const handleProbeModels = useCallback(
+    async (force = true) => {
+      if (probingModels) return;
+      setProbingModels(true);
+      try {
+        const res = await apiFetch('/api/ai/probe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: settings.aiMode || 'normal', force }),
+        });
+        const data = await safeParseJson<{
+          probedAt?: string;
+          activeBestModel?: string | null;
+          models?: AiModelOption[];
+        }>(res);
+        if (Array.isArray(data.models) && data.models.length > 0) {
+          setAiModels(data.models);
+        }
+        setAiProviderStatus((prev) => ({
+          ...prev,
+          activeBestModel: data.activeBestModel ?? prev.activeBestModel ?? null,
+          probedAt: data.probedAt || new Date().toISOString(),
+        }));
+      } catch {
+        // ignore probe error
+      } finally {
+        setProbingModels(false);
+      }
+    },
+    [probingModels, settings.aiMode]
+  );
+
+  const handleAiModeChange = useCallback(
+    (nextMode: AiExecutionMode) => {
+      const cleaned: AiExecutionMode =
+        nextMode === 'pro' || nextMode === 'offline' || nextMode === 'resilient'
+          ? nextMode
+          : 'normal';
+      setSelectedAiModeHeader(cleaned);
+      try {
+        localStorage.setItem('klipcut_ai_mode', cleaned);
+      } catch {
+        // ignore storage errors
+      }
+      setSettings((prev) => {
+        const updated = { ...prev, aiMode: cleaned };
+        if (authUser) {
+          queueUserDataSync({ settings: updated });
+        }
+        return updated;
+      });
+      setErrorMessage(null);
+      apiFetch('/api/ai/mode', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: cleaned }),
+      })
+        .then((r) =>
+          safeParseJson<{
+            activeBestModel?: string | null;
+            hasGeminiKey?: boolean;
+            hasOpenAiKey?: boolean;
+            hasGroqKey?: boolean;
+            models?: AiModelOption[];
+          }>(r)
+        )
+        .then((data) => {
+          if (Array.isArray(data.models) && data.models.length > 0) {
+            setAiModels(data.models);
+          }
+          setAiProviderStatus((prev) => ({
+            ...prev,
+            hasGeminiKey: Boolean(data.hasGeminiKey ?? prev.hasGeminiKey),
+            hasOpenAiKey: Boolean(data.hasOpenAiKey ?? prev.hasOpenAiKey),
+            hasGroqKey: Boolean(data.hasGroqKey ?? prev.hasGroqKey),
+            activeBestModel: data.activeBestModel ?? null,
+          }));
+        })
+        .catch(() => undefined);
+    },
+    [authUser, queueUserDataSync]
+  );
+
   const handleAiModelChange = useCallback(
     (nextModel: string) => {
       const cleaned = (nextModel || 'auto').trim() || 'auto';
@@ -294,10 +420,12 @@ export default function App() {
       apiFetch('/api/ai/model', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: cleaned }),
-      }).catch(() => undefined);
+        body: JSON.stringify({ model: cleaned, mode: settings.aiMode || 'normal' }),
+      })
+        .then(() => refreshAiModelsCatalog(settings.aiMode || 'normal'))
+        .catch(() => undefined);
     },
-    [authUser, queueUserDataSync]
+    [authUser, queueUserDataSync, refreshAiModelsCatalog, settings.aiMode]
   );
 
   const handleAutoAnalyzeChange = useCallback(
@@ -369,25 +497,43 @@ export default function App() {
     ])
       .then(async ([authRes, vidRes, expRes, presetRes, modelRes]) => {
         if (modelRes) {
-          if (Array.isArray(modelRes.models) && modelRes.models.length > 0) {
-            setAiModels(modelRes.models);
+          const modelData = modelRes as {
+            selectedMode?: AiExecutionMode;
+            selectedModel?: string;
+            activeBestModel?: string | null;
+            hasGeminiKey?: boolean;
+            hasOpenAiKey?: boolean;
+            hasGroqKey?: boolean;
+            models?: AiModelOption[];
+          };
+          if (Array.isArray(modelData.models) && modelData.models.length > 0) {
+            setAiModels(modelData.models);
           }
           setAiProviderStatus({
-            hasGeminiKey: Boolean(modelRes.hasGeminiKey),
-            hasOpenAiKey: Boolean(modelRes.hasOpenAiKey),
-            hasGroqKey: Boolean(modelRes.hasGroqKey),
+            hasGeminiKey: Boolean(modelData.hasGeminiKey),
+            hasOpenAiKey: Boolean(modelData.hasOpenAiKey),
+            hasGroqKey: Boolean(modelData.hasGroqKey),
+            activeBestModel: modelData.activeBestModel ?? null,
           });
-          if (modelRes.selectedModel) {
+          if (modelData.selectedModel) {
             let localPref: string | null = null;
+            let localModePref: AiExecutionMode | null = null;
             try {
               const rawPref = localStorage.getItem('klipcut_ai_model');
               localPref = rawPref && !rawPref.startsWith('openrouter:') ? rawPref : null;
+              const rawMode = localStorage.getItem('klipcut_ai_mode');
+              if (rawMode === 'pro' || rawMode === 'offline' || rawMode === 'resilient' || rawMode === 'normal') {
+                localModePref = rawMode;
+              }
             } catch {
               localPref = null;
+              localModePref = null;
             }
-            const resolved = localPref || modelRes.selectedModel;
+            const resolved = localPref || modelData.selectedModel;
+            const resolvedMode = localModePref || modelData.selectedMode || 'normal';
             setSelectedAiModelHeader(resolved);
-            setSettings((prev) => ({ ...prev, aiModel: resolved }));
+            setSelectedAiModeHeader(resolvedMode);
+            setSettings((prev) => ({ ...prev, aiModel: resolved, aiMode: resolvedMode }));
           }
         }
         if (authRes && 'mediaToken' in authRes) {
@@ -425,9 +571,17 @@ export default function App() {
               const rawUserModel = userDataRes.data.settings.aiModel;
               const userModel =
                 rawUserModel && !rawUserModel.startsWith('openrouter:') ? rawUserModel : 'auto';
+              const userMode: AiExecutionMode =
+                userDataRes.data.settings.aiMode === 'pro' ||
+                userDataRes.data.settings.aiMode === 'offline' ||
+                userDataRes.data.settings.aiMode === 'resilient'
+                  ? userDataRes.data.settings.aiMode
+                  : 'normal';
               setSelectedAiModelHeader(userModel);
+              setSelectedAiModeHeader(userMode);
               setSettings({
                 ...userDataRes.data.settings,
+                aiMode: userMode,
                 aiModel: userModel,
                 maxDuration: userDataRes.data.settings.maxDuration ?? 0,
               });
@@ -614,17 +768,22 @@ export default function App() {
           setCurrentTime(updatedProject.clips[0].startTime);
         }
         setActiveTab('studio');
+        refreshAiModelsCatalog(cfg.aiMode || 'normal');
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Failed to analyze video.';
         setErrorMessage(msg);
+        refreshAiModelsCatalog(cfg.aiMode || 'normal');
       } finally {
         setAnalyzingStage(null);
       }
     },
-    [settings, savedPresets, selectedUploadPresetId]
+    [settings, savedPresets, selectedUploadPresetId, refreshAiModelsCatalog]
   );
 
-  const handleUploadFile = async (file: File) => {
+  const handleUploadFile = async (
+    file: File,
+    opts?: { allowAudio?: boolean; stayInPodcastStudio?: boolean }
+  ): Promise<VideoProject | null> => {
     setErrorMessage(null);
     setUploadProgress({
       active: true,
@@ -642,16 +801,17 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           filename: file.name,
-          mimeType: file.type || 'video/mp4',
+          mimeType: file.type || (opts?.allowAudio ? 'audio/mpeg' : 'video/mp4'),
           sizeBytes: file.size,
           chunkSize: CHUNK_SIZE,
+          allowAudio: Boolean(opts?.allowAudio),
         }),
       });
       const initData = await safeParseJson<{ uploadId?: string; chunkSize?: number; error?: string }>(
         initRes
       );
       if (!initRes.ok || !initData.uploadId) {
-        throw new Error(initData.error || 'Could not initialize video upload.');
+        throw new Error(initData.error || 'Could not initialize upload.');
       }
 
       const uploadId = initData.uploadId;
@@ -734,6 +894,10 @@ export default function App() {
       setUploadProgress(null);
       setProjects((prev) => [project, ...prev]);
       setActiveProjectId(project.id);
+      if (opts?.stayInPodcastStudio) {
+        setActiveTab('podcast');
+        return project;
+      }
       if (autoAnalyze) {
         await runAnalysis(project.id);
       } else {
@@ -741,9 +905,11 @@ export default function App() {
         setCurrentTime(0);
         setActiveTab('studio');
       }
+      return project;
     } catch (err) {
       setUploadProgress(null);
       setErrorMessage(err instanceof Error ? err.message : 'Upload failed.');
+      return null;
     }
   };
 
@@ -1482,6 +1648,7 @@ export default function App() {
           captionStyle: clip.captionStyle,
           captionAnimation: clip.captionAnimation || 'word-pop',
           neonOutlineConfig: clip.neonOutlineConfig,
+          cinematicGlowConfig: clip.cinematicGlowConfig,
           captionMode: clip.captionMode || 'phrase',
           captionOffset: clip.captionOffset || 0,
           captionPosition: clip.captionPosition,
@@ -1590,16 +1757,36 @@ export default function App() {
       {errorMessage && activeTab !== 'library' && (
         <div
           role="alert"
-          className="bg-red-50 border-b border-red-200 px-6 py-2.5 flex items-center justify-between text-xs text-red-800"
+          className="bg-red-50 border-b border-red-200 px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-red-800"
         >
           <span>{errorMessage}</span>
-          <button
-            type="button"
-            onClick={() => setErrorMessage(null)}
-            className="text-red-700 hover:text-red-900 font-medium cursor-pointer"
-          >
-            Dismiss
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {(settings.aiMode || 'normal') !== 'resilient' && (
+              <button
+                type="button"
+                onClick={() => handleAiModeChange('resilient')}
+                className="px-2.5 py-1 rounded-md bg-zinc-950 text-white font-semibold hover:bg-zinc-800 cursor-pointer"
+              >
+                Use Smart Hybrid Mode
+              </button>
+            )}
+            {(settings.aiMode || 'normal') !== 'offline' && (
+              <button
+                type="button"
+                onClick={() => handleAiModeChange('offline')}
+                className="px-2.5 py-1 rounded-md border border-red-300 bg-white text-red-800 font-semibold hover:bg-red-100 cursor-pointer"
+              >
+                Offline Mode (No AI)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setErrorMessage(null)}
+              className="text-red-700 hover:text-red-900 font-medium cursor-pointer"
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
       )}
 
@@ -1630,6 +1817,10 @@ export default function App() {
             aiModels={aiModels}
             aiModel={settings.aiModel || 'auto'}
             onAiModelChange={handleAiModelChange}
+            aiMode={settings.aiMode || 'normal'}
+            onAiModeChange={handleAiModeChange}
+            onProbeModels={() => handleProbeModels(true)}
+            probingModels={probingModels}
             aiProviderStatus={aiProviderStatus}
           />
         )}
@@ -1680,6 +1871,29 @@ export default function App() {
             aiModels={aiModels}
             aiModel={settings.aiModel || 'auto'}
             onAiModelChange={handleAiModelChange}
+            aiMode={settings.aiMode || 'normal'}
+            onAiModeChange={handleAiModeChange}
+            onProbeModels={() => handleProbeModels(true)}
+            probingModels={probingModels}
+            aiProviderStatus={aiProviderStatus}
+          />
+        )}
+
+        {activeTab === 'podcast' && (
+          <PodcastStudioWorkspace
+            projects={projects}
+            activeProject={activeProject || projects[0] || null}
+            onSelectProject={(id) => {
+              setActiveProjectId(id);
+              const found = projects.find((p) => p.id === id);
+              if (found?.clips?.[0]) setSelectedClipId(found.clips[0].id);
+            }}
+            onUploadPodcastMedia={(file) =>
+              handleUploadFile(file, { allowAudio: true, stayInPodcastStudio: true })
+            }
+            uploadProgress={uploadProgress}
+            aiMode={settings.aiMode || 'normal'}
+            onExportComplete={(rec) => setExportsList((prev) => [rec, ...prev])}
           />
         )}
 
