@@ -16,6 +16,7 @@ import {
   Cpu,
   HardDrive,
   ShieldCheck,
+  Gamepad2,
 } from 'lucide-react';
 import {
   AiExecutionMode,
@@ -209,7 +210,7 @@ export function UploadWorkspace({
               <span className="text-xs font-semibold text-zinc-900">1. Choose Workflow</span>
               <span className="text-[11px] text-zinc-500">Tailors Studio tools</span>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {(
                 [
                   {
@@ -224,6 +225,12 @@ export function UploadWorkspace({
                     desc: 'Facecam split-screen, templates, ending stamps & SFX',
                     icon: Tv,
                   },
+                  {
+                    id: 'gaming-hook',
+                    title: 'Gaming Hook',
+                    desc: 'Static top white hook bar, normal footage, zero zoom or FX',
+                    icon: Gamepad2,
+                  },
                 ] as Array<{ id: VideoMode; title: string; desc: string; icon: typeof Mic }>
               ).map((modeOpt) => {
                 const active = (settings.videoMode || 'standard') === modeOpt.id;
@@ -232,7 +239,14 @@ export function UploadWorkspace({
                   <button
                     key={modeOpt.id}
                     type="button"
-                    onClick={() => onSettingsChange({ ...settings, videoMode: modeOpt.id })}
+                    onClick={() =>
+                      onSettingsChange({
+                        ...settings,
+                        videoMode: modeOpt.id,
+                        autoEditStyle:
+                          modeOpt.id === 'gaming-hook' ? undefined : settings.autoEditStyle,
+                      })
+                    }
                     className={`text-left rounded-xl border p-3.5 transition-all cursor-pointer flex items-start gap-3 ${
                       active
                         ? 'bg-zinc-950 border-zinc-950 text-white'
@@ -276,7 +290,11 @@ export function UploadWorkspace({
                   2. AI Auto-Edit Style
                 </span>
                 <span className="text-[11px] text-zinc-500">
-                  {settings.autoEditStyle ? 'Builds full edit timeline' : 'Optional'}
+                  {settings.autoEditStyle
+                    ? 'Builds full edit timeline'
+                    : (settings.videoMode || 'standard') === 'gaming-hook'
+                    ? 'Keep unselected for zero zoom'
+                    : 'Optional'}
                 </span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -399,6 +417,8 @@ export function UploadWorkspace({
                   <span className="font-semibold text-zinc-900">
                     {(settings.videoMode || 'standard') === 'streamer'
                       ? 'Streamer / Reaction'
+                      : (settings.videoMode || 'standard') === 'gaming-hook'
+                      ? 'Gaming Hook'
                       : 'Voiceover / Reels'}
                   </span>
                 </p>
@@ -1096,7 +1116,11 @@ export function UploadWorkspace({
                         <span className="font-mono">{formatBytes(proj.sizeBytes)}</span>
                         <span aria-hidden="true">·</span>
                         <span className="text-zinc-700 font-medium">
-                          {proj.videoMode === 'streamer' ? 'Streamer' : 'Voiceover'}
+                          {proj.videoMode === 'streamer'
+                            ? 'Streamer'
+                            : proj.videoMode === 'gaming-hook'
+                            ? 'Gaming Hook'
+                            : 'Voiceover'}
                         </span>
                         <span aria-hidden="true">·</span>
                         <span className="text-zinc-950 font-semibold">

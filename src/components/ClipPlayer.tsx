@@ -25,15 +25,21 @@ import {
 } from '../lib/neonOutline';
 import {
   buildCinematicGlowCssTextShadow,
+  buildCinematicGlowInRangeIndexMap,
   buildCinematicGlowWordKey,
   computeCinematicGlowMetrics,
   evaluateCinematicGlowFrame,
   formatCssRgba,
-  resolveCinematicGlowConfig,
+  resolveCinematicGlowBeatConfig,
   resolveCinematicGlowCssFontStack,
   resolveCinematicGlowCssFontWeight,
 } from '../lib/cinematicGlow';
 import { AI_EDIT_EVENT_LABELS, evaluateAutoEditFrame } from '../lib/autoEditTimeline';
+import {
+  computeGamingHookBannerMetrics,
+  getGamingHookBannerWindow,
+  resolveGamingHookBannerConfig,
+} from '../lib/gamingHookBanner';
 
 interface ClipPlayerProps {
   project: VideoProject;
@@ -609,6 +615,16 @@ export function ClipPlayer({
   const captionOffset = clip.captionOffset || 0;
   const captionTime = liveTime - captionOffset;
 
+  const cinematicGlowBeatIndexMap = useMemo(() => {
+    if (clip.captionAnimation !== 'cinematic-glow') return new Map<string, number>();
+    return buildCinematicGlowInRangeIndexMap({
+      captions: clip.captions,
+      clipStart: clip.startTime,
+      clipEnd: clip.endTime,
+      captionOffset,
+    });
+  }, [clip.captionAnimation, clip.captions, clip.startTime, clip.endTime, captionOffset]);
+
   const activeCaption: CaptionBeat | undefined = useMemo(() => {
     if (
       clip.captionStyle === 'none' &&
@@ -997,7 +1013,9 @@ export function ClipPlayer({
     }
 
     if (anim === 'cinematic-glow') {
-      const cgCfg = resolveCinematicGlowConfig(clip.cinematicGlowConfig);
+      const fallbackIdx = clip.captions.findIndex((b) => b.id === beat.id);
+      const cgBeatOrder = cinematicGlowBeatIndexMap.get(beat.id) ?? Math.max(0, fallbackIdx);
+      const cgCfg = resolveCinematicGlowBeatConfig(clip.cinematicGlowConfig, cgBeatOrder);
       const { line1, line2 } = splitBeatIntoTwoLines(beat);
       if (!line1 && !line2) return null;
 
@@ -2142,6 +2160,70 @@ export function ClipPlayer({
                 </div>
               );
             })()}
+
+          {/* Top Static Hook Banner (Gaming Mode) */}
+          {(() => {
+            const ghb = resolveGamingHookBannerConfig(clip.gamingHookBanner);
+            if (!ghb.enabled || !ghb.text.trim()) return null;
+            const clipDur = Math.max(0.2, clip.endTime - clip.startTime);
+            const relTime = Math.max(0, liveTime - clip.startTime);
+            const { start, end } = getGamingHookBannerWindow(ghb, clipDur);
+            if (relTime < start || relTime > end) return null;
+
+            const metrics = computeGamingHookBannerMetrics({
+              width: stageSize.width,
+              height: stageSize.height,
+              cfg: ghb,
+            });
+            if (metrics.lines.length === 0) return null;
+
+            const fontWeightNum =
+              ghb.fontWeight === 'extrabold' ? 800 : ghb.fontWeight === 'bold' ? 700 : 600;
+            const justifyClass =
+              ghb.textAlign === 'left'
+                ? 'items-start text-left'
+                : ghb.textAlign === 'right'
+                ? 'items-end text-right'
+                : 'items-center text-center';
+
+            return (
+              <div
+                aria-hidden="true"
+                style={{
+                  left: `${metrics.bannerX}px`,
+                  top: `${metrics.bannerY}px`,
+                  width: `${metrics.bannerW}px`,
+                  height: `${metrics.bannerH}px`,
+                  backgroundColor: ghb.backgroundColor,
+                  paddingLeft: `${metrics.padX}px`,
+                  paddingRight: `${metrics.padX}px`,
+                }}
+                className={`absolute z-30 pointer-events-none select-none flex flex-col justify-center overflow-hidden ${justifyClass}`}
+              >
+                {metrics.lines.map((line, li) => (
+                  <span
+                    key={li}
+                    style={{
+                      fontFamily: `"${ghb.fontFamily}", sans-serif`,
+                      fontWeight: fontWeightNum,
+                      fontSize: `${metrics.fontPx}px`,
+                      lineHeight: ghb.lineSpacing,
+                      letterSpacing: `${ghb.letterSpacing}em`,
+                      marginRight:
+                        ghb.textAlign === 'center' && metrics.letterSpacingPx > 0
+                          ? `-${metrics.letterSpacingPx}px`
+                          : undefined,
+                      color: ghb.textColor,
+                      fontSynthesis: 'none',
+                    }}
+                    className="block whitespace-nowrap"
+                  >
+                    {line}
+                  </span>
+                ))}
+              </div>
+            );
+          })()}
 
           {/* Pinned Tag (e.g. GTA 6 / Topic Label) */}
           {clip.pinnedTag && clip.pinnedTag.trim() && (

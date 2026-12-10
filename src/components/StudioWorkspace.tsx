@@ -25,6 +25,7 @@ import {
   Volume2,
   Wand2,
   Zap,
+  Gamepad2,
 } from 'lucide-react';
 import {
   AiEditStyle,
@@ -84,6 +85,11 @@ import {
 } from '../utils/format';
 import { ClipPlayer } from './ClipPlayer';
 import { CinematicGlowControls } from './CinematicGlowControls';
+import { GamingHookBannerControls } from './GamingHookBannerControls';
+import {
+  DEFAULT_GAMING_HOOK_BANNER,
+  formatHookLinesFromText,
+} from '../lib/gamingHookBanner';
 import { AutoEditTimeline } from './AutoEditTimeline';
 import { AreaCropModal } from './AreaCropModal';
 import { getDefaultCinematicGlowConfig } from '../lib/cinematicGlow';
@@ -247,14 +253,31 @@ export function StudioWorkspace({
   probingModels = false,
   aiProviderStatus,
 }: StudioWorkspaceProps) {
-  const videoMode: VideoMode = project.videoMode === 'streamer' ? 'streamer' : 'standard';
+  const videoMode: VideoMode =
+    project.videoMode === 'streamer'
+      ? 'streamer'
+      : project.videoMode === 'gaming-hook'
+      ? 'gaming-hook'
+      : 'standard';
   const [sortBy, setSortBy] = useState<'score' | 'time'>('score');
   const [searchQuery, setSearchQuery] = useState('');
   const [inspectorTab, setInspectorTab] = useState<
-    'streamer' | 'sfx' | 'ai' | 'framing' | 'captions' | 'onscreen' | 'score'
-  >(videoMode === 'streamer' ? 'streamer' : 'sfx');
+    'hook' | 'streamer' | 'sfx' | 'ai' | 'framing' | 'captions' | 'onscreen' | 'score'
+  >(
+    videoMode === 'streamer'
+      ? 'streamer'
+      : videoMode === 'gaming-hook'
+      ? 'hook'
+      : 'sfx'
+  );
   useEffect(() => {
-    setInspectorTab(videoMode === 'streamer' ? 'streamer' : 'sfx');
+    setInspectorTab(
+      videoMode === 'streamer'
+        ? 'streamer'
+        : videoMode === 'gaming-hook'
+        ? 'hook'
+        : 'sfx'
+    );
   }, [project.id, videoMode]);
   const [cropModalTarget, setCropModalTarget] = useState<'top' | 'bottom' | null>(null);
   const [exportQuality, setExportQuality] = useState<ExportQuality>('720p');
@@ -269,6 +292,7 @@ export function StudioWorkspace({
   const [onScreenAiMode, setOnScreenAiMode] = useState<OnScreenTextAiMode>('hook');
   const [onScreenPrompt, setOnScreenPrompt] = useState('');
   const [sfxIntensity, setSfxIntensity] = useState<SfxIntensity>('balanced');
+  const [sfxSearch, setSfxSearch] = useState('');
   const [isGeneratingSfx, setIsGeneratingSfx] = useState(false);
   const [isRegeneratingAll, setIsRegeneratingAll] = useState(false);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -356,6 +380,8 @@ export function StudioWorkspace({
       cof: activeClip.captionOffset,
       cps: activeClip.captionPosition,
       csz: activeClip.captionSize,
+      noc: activeClip.neonOutlineConfig,
+      cgc: activeClip.cinematicGlowConfig,
       caps: activeClip.captions,
       ose: activeClip.onScreenTextEnabled,
       oss: activeClip.onScreenTextStyle,
@@ -364,6 +390,7 @@ export function StudioWorkspace({
       osx: activeClip.onScreenTextX,
       osy: activeClip.onScreenTextY,
       ost: activeClip.onScreenTexts,
+      ghb: activeClip.gamingHookBanner,
       sfe: activeClip.sfxEnabled,
       sfv: activeClip.sfxVolume,
       sfc: activeClip.sfxCues,
@@ -798,14 +825,16 @@ export function StudioWorkspace({
 
   const selectCaptionAnimation = (animId: CaptionAnimation) => {
     if (animId === 'cinematic-glow') {
-      const keepExisting = activeClip.captionAnimation === 'cinematic-glow';
+      const keepExisting =
+        activeClip.captionAnimation === 'cinematic-glow' &&
+        activeClip.cinematicGlowConfig?.presetId !== 'mix-all';
       onUpdateClip(activeClip.id, {
         captionAnimation: 'cinematic-glow',
-        captionPosition: keepExisting ? activeClip.captionPosition : 'middle',
+        captionPosition: activeClip.captionAnimation === 'cinematic-glow' ? activeClip.captionPosition : 'middle',
         captionMode: 'phrase',
         cinematicGlowConfig: keepExisting
           ? activeClip.cinematicGlowConfig || getDefaultCinematicGlowConfig('emerald-cinematic')
-          : activeClip.cinematicGlowConfig || getDefaultCinematicGlowConfig('emerald-cinematic'),
+          : getDefaultCinematicGlowConfig('emerald-cinematic'),
       });
     } else if (animId === 'cinematic-neon') {
       const keepExisting = activeClip.captionAnimation === 'cinematic-neon';
@@ -834,6 +863,22 @@ export function StudioWorkspace({
       onUpdateClip(activeClip.id, { captionAnimation: animId });
     }
   };
+
+  const selectCinematicGlowMixAll = () => {
+    onUpdateClip(activeClip.id, {
+      captionAnimation: 'cinematic-glow',
+      captionPosition:
+        activeClip.captionAnimation === 'cinematic-glow'
+          ? activeClip.captionPosition
+          : 'middle',
+      captionMode: 'phrase',
+      cinematicGlowConfig: getDefaultCinematicGlowConfig('mix-all'),
+    });
+  };
+
+  const isCinematicGlowMixActive =
+    activeClip.captionAnimation === 'cinematic-glow' &&
+    activeClip.cinematicGlowConfig?.presetId === 'mix-all';
 
   const updateNeonOutline = (patch: Partial<NeonOutlineConfig>) => {
     const preset =
@@ -1629,42 +1674,58 @@ export function StudioWorkspace({
       <aside className="border-t lg:border-t-0 lg:border-l border-zinc-200 bg-white flex flex-col lg:min-h-0">
         {/* Segmented Mode Switcher + Inspector Tabs + AI Auto-Kit Quick Controls */}
         <div className="p-3 border-b border-zinc-200 shrink-0 space-y-2.5">
-          {/* Project Mode Switcher (Voiceover / Reels vs Streamer / Reaction) */}
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-zinc-100 border border-zinc-200">
+          {/* Project Mode Switcher (Voiceover / Reels vs Streamer / Reaction vs Gaming Hook) */}
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-zinc-100 border border-zinc-200">
             <button
               type="button"
               onClick={() => onSwitchVideoMode?.('standard')}
-              className={`py-1.5 px-2 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer flex items-center justify-center gap-1.5 ${
+              className={`py-1.5 px-1.5 rounded-md text-[10px] sm:text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
                 videoMode === 'standard'
                   ? 'bg-zinc-950 text-white'
                   : 'text-zinc-600 hover:text-zinc-950'
               }`}
             >
               <Mic className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span>Voiceover / Reels</span>
+              <span>Voiceover</span>
             </button>
             <button
               type="button"
               onClick={() => onSwitchVideoMode?.('streamer')}
-              className={`py-1.5 px-2 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer flex items-center justify-center gap-1.5 ${
+              className={`py-1.5 px-1.5 rounded-md text-[10px] sm:text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
                 videoMode === 'streamer'
                   ? 'bg-zinc-950 text-white'
                   : 'text-zinc-600 hover:text-zinc-950'
               }`}
             >
               <Tv className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span>Streamer / Reaction</span>
+              <span>Streamer</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSwitchVideoMode?.('gaming-hook')}
+              className={`py-1.5 px-1.5 rounded-md text-[10px] sm:text-[11px] font-semibold transition-colors whitespace-nowrap cursor-pointer flex items-center justify-center gap-1 ${
+                videoMode === 'gaming-hook'
+                  ? 'bg-zinc-950 text-white'
+                  : 'text-zinc-600 hover:text-zinc-950'
+              }`}
+            >
+              <Gamepad2 className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>Gaming Hook</span>
             </button>
           </div>
 
           <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-zinc-100 border border-zinc-200">
             {(videoMode === 'streamer'
               ? (['streamer', 'sfx', 'ai', 'framing', 'captions', 'onscreen'] as const)
+              : videoMode === 'gaming-hook'
+              ? (['hook', 'framing', 'captions', 'onscreen', 'sfx', 'ai'] as const)
               : (['sfx', 'ai', 'framing', 'captions', 'onscreen', 'score'] as const)
             ).map((tab) => {
               const active = inspectorTab === tab;
               const label =
-                tab === 'streamer'
+                tab === 'hook'
+                  ? 'Hook Bar'
+                  : tab === 'streamer'
                   ? 'Streamer'
                   : tab === 'sfx'
                   ? 'Voice SFX'
@@ -1686,6 +1747,7 @@ export function StudioWorkspace({
                     active ? 'bg-zinc-950 text-white font-semibold' : 'text-zinc-600 hover:text-zinc-950'
                   }`}
                 >
+                  {tab === 'hook' && <Gamepad2 className="w-3 h-3 shrink-0" aria-hidden="true" />}
                   {tab === 'streamer' && <Tv className="w-3 h-3 shrink-0" aria-hidden="true" />}
                   {tab === 'sfx' && <Volume2 className="w-3 h-3 shrink-0" aria-hidden="true" />}
                   <span>{label}</span>
@@ -1949,6 +2011,109 @@ export function StudioWorkspace({
 
         {/* Inspector Body */}
         <div className="lg:flex-1 lg:overflow-y-auto p-4 space-y-5">
+          {inspectorTab === 'hook' && (
+            <div className="space-y-4">
+              <div className="rounded-xl border border-zinc-200 bg-zinc-50 p-3 space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-zinc-950 flex items-center gap-1.5">
+                      <Gamepad2 className="w-3.5 h-3.5 text-zinc-900" aria-hidden="true" />
+                      <span>Gaming Hook Clean Mode</span>
+                    </h3>
+                    <p className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
+                      Static full-width white top banner with natural unedited footage (no zoom, shake, or flash).
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateClip(activeClip.id, {
+                      cropMode: activeClip.cropMode === 'split' ? 'fill' : activeClip.cropMode,
+                      colorGrade: 'none',
+                      sharpness: 0,
+                      ccBrightness: 0,
+                      ccContrast: 0,
+                      ccSaturation: 0,
+                      beatPulse: false,
+                      impactShake: false,
+                      impactFlash: false,
+                      endingEffect: 'none',
+                      endingEmoji: '',
+                      onScreenTextEnabled: false,
+                      captionStyle: 'none',
+                      captionAnimation: 'none',
+                      sfxEnabled: false,
+                      gamingHookBanner: {
+                        ...DEFAULT_GAMING_HOOK_BANNER,
+                        enabled: true,
+                        text:
+                          activeClip.gamingHookBanner?.text?.trim() ||
+                          formatHookLinesFromText(
+                            activeClip.hook || activeClip.title || DEFAULT_GAMING_HOOK_BANNER.text
+                          ),
+                      },
+                    })
+                  }
+                  className="w-full py-2 px-3 rounded-lg bg-zinc-950 hover:bg-zinc-800 text-white text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  Apply Clean Reference Setup (Zero Zoom / FX)
+                </button>
+              </div>
+
+              <GamingHookBannerControls
+                clip={activeClip}
+                onUpdate={(patch) =>
+                  onUpdateClip(activeClip.id, { gamingHookBanner: patch })
+                }
+              />
+
+              {/* Quick Aspect Ratio & Framing Proportions */}
+              <div className="space-y-2.5 pt-3 border-t border-zinc-200">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-zinc-900">
+                    Output Format &amp; Framing
+                  </span>
+                  <span className="text-[10px] text-zinc-500">Proportional banner</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {aspectChoices.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateClip(activeClip.id, { aspectRatio: opt.id })}
+                      className={`py-1.5 rounded-lg text-xs font-mono font-medium transition-colors cursor-pointer border ${
+                        activeClip.aspectRatio === opt.id
+                          ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                          : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {cropChoices
+                    .filter((opt) => opt.id !== 'split')
+                    .map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onUpdateClip(activeClip.id, { cropMode: opt.id })}
+                        className={`py-1.5 px-2 rounded-lg text-xs font-medium transition-colors cursor-pointer border ${
+                          activeClip.cropMode === opt.id
+                            ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                            : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {inspectorTab === 'streamer' && (
             <div className="space-y-5">
               {/* Facecam & Main Area Visual Crop Picker */}
@@ -2159,6 +2324,14 @@ export function StudioWorkspace({
                   </div>
                 </div>
               </div>
+
+              {/* Reference-Matched Static Hook Banner (Gaming Mode) */}
+              <GamingHookBannerControls
+                clip={activeClip}
+                onUpdate={(patch) =>
+                  onUpdateClip(activeClip.id, { gamingHookBanner: patch })
+                }
+              />
 
               {/* 1-Click Streamer Edit Templates */}
               <div className="space-y-2 pt-4 border-t border-zinc-200">
@@ -2884,13 +3057,31 @@ export function StudioWorkspace({
                 </div>
 
                 {/* Quick Drop & Audition Soundboard */}
-                <div className="space-y-1.5 pt-3 border-t border-zinc-200">
+                <div className="space-y-2 pt-3 border-t border-zinc-200">
                   <div className="flex items-center justify-between text-[11px] text-zinc-500">
                     <span>Soundboard (add at playhead)</span>
                     <span className="font-mono tabular-nums">{SFX_CATALOG.length} sounds</span>
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto pr-0.5">
-                    {SFX_CATALOG.map((sfx) => (
+                  <div className="relative">
+                    <Search className="w-3 h-3 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={sfxSearch}
+                      onChange={(e) => setSfxSearch(e.target.value)}
+                      placeholder="Filter sounds (e.g. undertaker, choir, explosion)..."
+                      className="w-full rounded-lg border border-zinc-200 bg-white pl-7 pr-2.5 py-1 text-[11px] text-zinc-900 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-950"
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                    {SFX_CATALOG.filter((sfx) => {
+                      const q = sfxSearch.trim().toLowerCase();
+                      return (
+                        !q ||
+                        sfx.label.toLowerCase().includes(q) ||
+                        sfx.vibe.toLowerCase().includes(q) ||
+                        sfx.id.toLowerCase().includes(q)
+                      );
+                    }).map((sfx) => (
                       <div
                         key={sfx.id}
                         className="flex items-center rounded-lg border border-zinc-200 bg-white overflow-hidden"
@@ -2906,7 +3097,7 @@ export function StudioWorkspace({
                         <button
                           type="button"
                           onClick={() => addSfxAtPlayhead(sfx.id)}
-                          title={`Add ${sfx.label} at playhead`}
+                          title={`${sfx.label} — ${sfx.vibe}`}
                           className="flex-1 text-left px-2 py-1.5 text-[11px] font-medium text-zinc-800 hover:bg-zinc-100 truncate cursor-pointer"
                         >
                           + {sfx.label}
@@ -3780,6 +3971,10 @@ export function StudioWorkspace({
                   <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                     {captionAnimationChoices.map((anim) => {
                       const currentAnim = activeClip.captionAnimation || 'word-pop';
+                      const isSel =
+                        anim.id === 'cinematic-glow'
+                          ? currentAnim === 'cinematic-glow' && !isCinematicGlowMixActive
+                          : currentAnim === anim.id;
                       return (
                         <button
                           key={anim.id}
@@ -3792,7 +3987,7 @@ export function StudioWorkspace({
                               ? 'col-span-2 sm:col-span-3'
                               : ''
                           } ${
-                            currentAnim === anim.id
+                            isSel
                               ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
                               : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
                           }`}
@@ -3801,6 +3996,22 @@ export function StudioWorkspace({
                         </button>
                       );
                     })}
+                    <button
+                      type="button"
+                      onClick={selectCinematicGlowMixAll}
+                      className={`col-span-2 sm:col-span-3 py-2 px-2.5 rounded-lg text-xs text-center transition-colors cursor-pointer whitespace-nowrap border flex items-center justify-center gap-2 ${
+                        isCinematicGlowMixActive
+                          ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                          : 'bg-white text-zinc-800 border-zinc-200 hover:border-zinc-400 font-medium'
+                      }`}
+                    >
+                      <span className="inline-flex items-center -space-x-1 shrink-0">
+                        <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#6EE7B7]" />
+                        <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#22D3EE]" />
+                        <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#A855F7]" />
+                      </span>
+                      <span>Cinematic Glow: Mix All 3 (Auto Varying Colors)</span>
+                    </button>
                   </div>
                   {renderNeonOutlineControls()}
                   {activeClip.captionAnimation === 'cinematic-glow' && (
@@ -4575,6 +4786,10 @@ export function StudioWorkspace({
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       {captionAnimationChoices.map((anim) => {
                         const currentAnim = activeClip.captionAnimation || 'word-pop';
+                        const isSel =
+                          anim.id === 'cinematic-glow'
+                            ? currentAnim === 'cinematic-glow' && !isCinematicGlowMixActive
+                            : currentAnim === anim.id;
                         return (
                           <button
                             key={anim.id}
@@ -4587,7 +4802,7 @@ export function StudioWorkspace({
                                 ? 'col-span-2 sm:col-span-3'
                                 : ''
                             } ${
-                              currentAnim === anim.id
+                              isSel
                                 ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
                                 : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
                             }`}
@@ -4596,6 +4811,22 @@ export function StudioWorkspace({
                           </button>
                         );
                       })}
+                      <button
+                        type="button"
+                        onClick={selectCinematicGlowMixAll}
+                        className={`col-span-2 sm:col-span-3 py-1.5 px-2.5 rounded-lg text-xs text-center transition-colors cursor-pointer whitespace-nowrap border flex items-center justify-center gap-2 ${
+                          isCinematicGlowMixActive
+                            ? 'bg-zinc-950 text-white border-zinc-950 font-semibold'
+                            : 'bg-white text-zinc-800 border-zinc-200 hover:border-zinc-400 font-medium'
+                        }`}
+                      >
+                        <span className="inline-flex items-center -space-x-1 shrink-0">
+                          <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#6EE7B7]" />
+                          <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#22D3EE]" />
+                          <span className="w-2.5 h-2.5 rounded-full border border-black/20 bg-[#A855F7]" />
+                        </span>
+                        <span>Cinematic Glow: Mix All 3 (Auto Varying Colors)</span>
+                      </button>
                     </div>
                   </div>
                   {renderNeonOutlineControls()}

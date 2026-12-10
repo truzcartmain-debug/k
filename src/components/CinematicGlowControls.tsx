@@ -15,6 +15,7 @@ import {
   CINEMATIC_GLOW_FONT_OPTIONS,
   CINEMATIC_GLOW_PRESET_META,
   getDefaultCinematicGlowConfig,
+  resolveCinematicGlowBeatConfig,
   resolveCinematicGlowConfig,
   splitBeatIntoTwoLines,
 } from '../lib/cinematicGlow';
@@ -109,14 +110,29 @@ export const CinematicGlowControls: React.FC<CinematicGlowControlsProps> = ({
         </button>
       </div>
 
-      {/* 3 Built-In Reference Presets */}
+      {/* 3 Built-In Reference Presets + Mix All 3 Styles */}
       <div className="space-y-1.5">
-        <span className="block text-[11px] font-medium text-zinc-600">
-          Reference Style Preset
-        </span>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="block text-[11px] font-medium text-zinc-600">
+            Reference Style Preset
+          </span>
+          <button
+            type="button"
+            aria-pressed={cfg.dynamicTextColors}
+            onClick={() => updateConfig({ dynamicTextColors: !cfg.dynamicTextColors })}
+            className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition-colors cursor-pointer ${
+              cfg.dynamicTextColors
+                ? 'bg-zinc-950 text-white border-zinc-950'
+                : 'bg-white text-zinc-700 border-zinc-200 hover:border-zinc-400'
+            }`}
+          >
+            {cfg.dynamicTextColors ? 'Auto-Vary Colors: ON' : 'Auto-Vary Colors: OFF'}
+          </button>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
           {CINEMATIC_GLOW_PRESET_META.map((preset) => {
             const isSelected = cfg.presetId === preset.id;
+            const isMix = preset.id === 'mix-all';
             return (
               <button
                 key={preset.id}
@@ -131,10 +147,27 @@ export const CinematicGlowControls: React.FC<CinematicGlowControlsProps> = ({
               >
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="text-[11px] font-semibold truncate">{preset.label}</span>
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
-                    style={{ backgroundColor: preset.accentHex }}
-                  />
+                  {isMix ? (
+                    <span className="inline-flex items-center -space-x-1 shrink-0">
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-black/20"
+                        style={{ backgroundColor: '#6EE7B7' }}
+                      />
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-black/20"
+                        style={{ backgroundColor: '#22D3EE' }}
+                      />
+                      <span
+                        className="w-2.5 h-2.5 rounded-full border border-black/20"
+                        style={{ backgroundColor: '#A855F7' }}
+                      />
+                    </span>
+                  ) : (
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-black/15"
+                      style={{ backgroundColor: preset.accentHex }}
+                    />
+                  )}
                 </div>
                 <span
                   className={`block text-[10px] mt-0.5 truncate ${
@@ -905,6 +938,19 @@ export const CinematicGlowControls: React.FC<CinematicGlowControlsProps> = ({
       {/* COLOR & PER-WORD COLOR OVERRIDES */}
       {activeTab === 'color' && (
         <div className="space-y-2.5">
+          <button
+            type="button"
+            aria-pressed={cfg.dynamicTextColors}
+            onClick={() => updateConfig({ dynamicTextColors: !cfg.dynamicTextColors })}
+            className={`w-full py-1.5 px-2.5 rounded border text-[11px] font-semibold flex items-center justify-between cursor-pointer ${
+              cfg.dynamicTextColors
+                ? 'bg-zinc-950 text-white border-zinc-950'
+                : 'bg-white text-zinc-800 border-zinc-200 hover:border-zinc-400'
+            }`}
+          >
+            <span>Vary Text &amp; Glow Color Every Beat</span>
+            <span>{cfg.dynamicTextColors ? 'ON' : 'OFF'}</span>
+          </button>
           <div className="grid grid-cols-2 gap-2">
             <label className="space-y-1">
               <span className="block text-[11px] font-medium text-zinc-600">
@@ -1027,11 +1073,17 @@ export const CinematicGlowControls: React.FC<CinematicGlowControlsProps> = ({
                 </label>
               </div>
 
-              {targetBeat && (
+              {targetBeat && (() => {
+                const targetBeatIdx = Math.max(
+                  0,
+                  clip.captions.findIndex((b) => b.id === targetBeat.id)
+                );
+                const beatResolvedCfg = resolveCinematicGlowBeatConfig(cfg, targetBeatIdx);
+                return (
                 <div className="space-y-1.5 rounded border border-zinc-200 bg-white p-2">
                   {[
-                    { lineNum: 1 as const, text: targetSplit.line1, baseHex: cfg.line1Color },
-                    { lineNum: 2 as const, text: targetSplit.line2, baseHex: cfg.line2Color },
+                    { lineNum: 1 as const, text: targetSplit.line1, baseHex: beatResolvedCfg.line1Color },
+                    { lineNum: 2 as const, text: targetSplit.line2, baseHex: beatResolvedCfg.line2Color },
                   ]
                     .filter((ln) => ln.text.trim().length > 0)
                     .map((ln) => {
@@ -1093,7 +1145,8 @@ export const CinematicGlowControls: React.FC<CinematicGlowControlsProps> = ({
                       );
                     })}
                 </div>
-              )}
+                );
+              })()}
             </div>
           )}
         </div>

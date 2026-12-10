@@ -52,6 +52,7 @@ export function extractPresetSettingsFromClip(
     onScreenTextPosition: clip.onScreenTextPosition,
     onScreenTextX: clip.onScreenTextX,
     onScreenTextY: clip.onScreenTextY,
+    gamingHookBanner: clip.gamingHookBanner ? { ...clip.gamingHookBanner } : undefined,
     sfxEnabled: clip.sfxEnabled,
     sfxVolume: clip.sfxVolume,
   };
@@ -111,6 +112,7 @@ export function applyPresetSettingsToClip(
     onScreenTextPosition: settings.onScreenTextPosition,
     onScreenTextX: settings.onScreenTextX,
     onScreenTextY: settings.onScreenTextY,
+    gamingHookBanner: settings.gamingHookBanner ? { ...settings.gamingHookBanner } : undefined,
     sfxEnabled: settings.sfxEnabled,
     sfxVolume: settings.sfxVolume,
   };

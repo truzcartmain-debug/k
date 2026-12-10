@@ -303,14 +303,12 @@ export const PodcastPreviewCanvas: React.FC<PodcastPreviewCanvasProps> = ({
                 curSpeakers.find((s) => s.id !== spk1?.id) ||
                 curSpeakers[0];
 
-              // Smooth shot entry progress for zoom-in / crossfade transitions
-              let shotZoom = 1.0;
+              // Smooth shot entry progress for crossfade transitions (steady framing, zero zoom-in/zoom-back)
               let shotAlpha = 1.0;
-              if (activeShot && activeShot.transition !== 'cut') {
+              if (activeShot && activeShot.transition === 'crossfade') {
                 const td = Math.max(0.06, activeShot.transitionDuration || 0.16);
                 const elap = clampNum((t - activeShot.start) / td, 0, 1);
-                if (activeShot.transition === 'crossfade') shotAlpha = 0.25 + 0.75 * elap;
-                if (activeShot.transition === 'zoom-in') shotZoom = 1.06 - 0.06 * elap;
+                shotAlpha = 0.25 + 0.75 * elap;
               }
 
               if (activeShot?.shotType === 'full-frame') {
@@ -362,7 +360,7 @@ export const PodcastPreviewCanvas: React.FC<PodcastPreviewCanvasProps> = ({
                   outW: targetW,
                   outH: targetH,
                   speaker: spk1,
-                  zoomMultiplier: shotZoom,
+                  zoomMultiplier: 1.0,
                 });
                 renderCutoutSpeakerToCanvas({
                   targetCtx: ctx,
@@ -398,13 +396,7 @@ export const PodcastPreviewCanvas: React.FC<PodcastPreviewCanvasProps> = ({
               if (cached.kind === 'image') {
                 const img = cached.el as HTMLImageElement;
                 if (img.complete && img.naturalWidth > 0) {
-                  const prog = clampNum(
-                    (t - activeBroll.item.start) /
-                      Math.max(0.2, activeBroll.item.end - activeBroll.item.start),
-                    0,
-                    1
-                  );
-                  drawCoverMedia(ctx, img, targetW, targetH, 1.0 + prog * 0.08);
+                  drawCoverMedia(ctx, img, targetW, targetH, 1.0);
                 }
               } else {
                 const bv = cached.el as HTMLVideoElement;
@@ -416,7 +408,7 @@ export const PodcastPreviewCanvas: React.FC<PodcastPreviewCanvasProps> = ({
                 if (playing && bv.paused) bv.play().catch(() => undefined);
                 if (!playing && !bv.paused) bv.pause();
                 if (bv.readyState >= 2) {
-                  drawCoverMedia(ctx, bv, targetW, targetH, 1.02);
+                  drawCoverMedia(ctx, bv, targetW, targetH, 1.0);
                 }
               }
               ctx.restore();

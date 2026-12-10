@@ -60,6 +60,34 @@ export type OnScreenTextAnimation =
   | 'none';
 export type OnScreenTextPosition = 'top' | 'upper-middle' | 'lower-middle';
 export type OnScreenTextAiMode = 'hook' | 'callouts' | 'full';
+
+export type GamingHookBannerFont =
+  | 'Barlow Condensed'
+  | 'Bebas Neue'
+  | 'Poppins'
+  | 'Noto Sans'
+  | 'Liberation Sans';
+export type GamingHookBannerWeight = 'semibold' | 'bold' | 'extrabold';
+export type GamingHookBannerAlign = 'left' | 'center' | 'right';
+
+export interface GamingHookBannerConfig {
+  enabled?: boolean;
+  text?: string;
+  fontFamily?: GamingHookBannerFont;
+  fontWeight?: GamingHookBannerWeight;
+  fontSize?: number; // normalized scale 18 to 64 (default 35 => 3.5% of frame height)
+  letterSpacing?: number; // em (-0.02 to 0.25, default 0.08)
+  lineSpacing?: number; // line-height multiplier (0.90 to 1.60, default 1.12)
+  textAlign?: GamingHookBannerAlign;
+  textColor?: string; // hex default '#000000'
+  backgroundColor?: string; // hex default '#FFFFFF'
+  heightPct?: number; // % of frame height (6 to 28, default 11.5)
+  xPct?: number; // % of frame width (-30 to 30, default 0)
+  yPct?: number; // % of frame height (0 to 85, default 0)
+  startTime?: number; // clip-relative seconds (default 0)
+  duration?: number; // seconds (<= 0 or undefined = full clip)
+  uppercase?: boolean; // default true
+}
 export type TargetDuration = 'auto' | '7-17s' | 'short' | 'medium' | 'long';
 export type ExportQuality = '720p' | '1080p';
 export type AiRewriteTone = 'viral' | 'curiosity' | 'bold' | 'educational';
@@ -76,7 +104,6 @@ export type EndingEffect = 'none' | 'busted' | 'wasted' | 'tbc';
 export type SubtitleLanguage = 'auto' | 'en' | 'hinglish' | 'hi' | 'es';
 export type SfxIntensity = 'subtle' | 'balanced' | 'hype';
 export type SfxId =
-  | 'shocked'
   | 'bruh'
   | 'faaah'
   | 'metal-gear-alert'
@@ -89,7 +116,30 @@ export type SfxId =
   | 'anime-ahh'
   | 'ding'
   | 'boom'
-  | 'core';
+  | 'core'
+  | 'shocked'
+  | 'heavenly-choir'
+  | 'oh-my-gah'
+  | 'ack-scream'
+  | 'sicko-mode'
+  | 'suspense-riser'
+  | 'awkward-moment'
+  | 'huh-cat'
+  | 'cat-laugh'
+  | 'spiderman-meme'
+  | 'romance-swell'
+  | 'explosion'
+  | 'apple-pay'
+  | 'ding-bright'
+  | 'gunshot'
+  | 'undertaker-bell'
+  | 'anime-wow'
+  | 'duck-squeak'
+  | 'wrong-buzzer'
+  | 'get-out'
+  | 'screaming-chicken'
+  | 'dexter-suspense'
+  | 'among-us-reveal';
 
 export type FlashColor = 'none' | 'green' | 'red';
 export type ImpactFlashMode = 'auto' | 'green' | 'red';
@@ -172,7 +222,8 @@ export interface NeonOutlineConfig {
 export type CinematicGlowPresetId =
   | 'emerald-cinematic'
   | 'electric-thunder'
-  | 'purple-monster';
+  | 'purple-monster'
+  | 'mix-all';
 
 export type CinematicGlowFontFamily =
   | 'Poppins'
@@ -241,6 +292,7 @@ export interface CinematicGlowConfig {
   line1Color?: string;
   line2Color?: string;
   wordColors?: Record<string, string>; // key `${beatId}:${lineNum}:${wordIdx}` -> #RRGGBB
+  dynamicTextColors?: boolean; // when true (default in 'mix-all'), rotates text & glow colors per beat
 }
 
 export interface ScoreBreakdown {
@@ -378,6 +430,7 @@ export interface ClipCandidate {
   onScreenTextX?: number; // 8 to 92 horizontal %, default 50
   onScreenTextY?: number; // 5 to 90 vertical %, default mapped from preset
   onScreenTexts?: OnScreenTextItem[];
+  gamingHookBanner?: GamingHookBannerConfig;
   sfxEnabled?: boolean;
   sfxVolume?: number; // Master SFX multiplier (0.0 to 1.5, default 1.0)
   sfxCues?: SfxCue[];
@@ -396,7 +449,7 @@ export interface TranscriptLine {
   text: string;
 }
 
-export type VideoMode = 'standard' | 'streamer';
+export type VideoMode = 'standard' | 'streamer' | 'gaming-hook';
 
 export type AiExecutionMode = 'normal' | 'pro' | 'offline' | 'resilient';
 
@@ -521,6 +574,7 @@ export interface ClipPresetSettings {
   onScreenTextPosition?: OnScreenTextPosition;
   onScreenTextX?: number;
   onScreenTextY?: number;
+  gamingHookBanner?: GamingHookBannerConfig;
   sfxEnabled?: boolean;
   sfxVolume?: number;
 }
@@ -662,6 +716,7 @@ export interface PodcastSubtitleConfig {
   mainTextColor: string; // default '#FFFFFF'
   activeWordColor: string; // default '#FACC15' (yellow)
   secondaryHighlightColor: string; // default '#22C55E' (green)
+  dynamicWordColors?: boolean; // rotate active highlight color per phrase/turn
   karaokeEnabled: boolean;
   highlightSpeed: number; // 0.6 to 1.5
   timingOffsetSec: number; // -0.5 to 0.5

@@ -50,6 +50,7 @@ import {
   saveLocalPresets,
   saveSelectedUploadPresetId,
 } from './lib/presets';
+import { DEFAULT_GAMING_HOOK_BANNER } from './lib/gamingHookBanner';
 
 async function safeParseJson<T = Record<string, unknown>>(res: Response): Promise<T> {
   const text = await res.text();
@@ -1154,7 +1155,8 @@ export default function App() {
     if (!activeProject) return;
     const safeStart = Math.max(0, Math.min(startTime, Math.max(0, activeProject.duration - 2)));
     const safeEnd = Math.min(activeProject.duration, Math.max(safeStart + 2, endTime));
-    const autoApplyAi = settings.autoApplyAiEdits !== false;
+    const isGamingHookMode = activeProject.videoMode === 'gaming-hook';
+    const autoApplyAi = !isGamingHookMode && settings.autoApplyAiEdits !== false;
     const autoSfxOn = autoApplyAi && settings.autoSfx !== false;
     const selectedPreset = savedPresets.find((p) => p.id === selectedUploadPresetId);
     const baseClip: ClipCandidate = {
@@ -1177,9 +1179,10 @@ export default function App() {
       ccSaturation: 0,
       beatPulse: autoApplyAi,
       impactShake: false,
+      impactFlash: false,
       endingEffect: 'none',
       captionStyle: autoApplyAi ? 'hormozi' : 'none',
-      captionAnimation: 'word-pop',
+      captionAnimation: isGamingHookMode ? 'none' : 'word-pop',
       captionMode: 'phrase',
       captionOffset: 0,
       captionPosition: 'bottom',
@@ -1191,6 +1194,9 @@ export default function App() {
       onScreenTextX: 50,
       onScreenTextY: 12,
       onScreenTexts: [],
+      gamingHookBanner: isGamingHookMode
+        ? { ...DEFAULT_GAMING_HOOK_BANNER, enabled: true }
+        : undefined,
       sfxEnabled: autoSfxOn,
       sfxCues: [],
       captions: [],
@@ -1215,7 +1221,7 @@ export default function App() {
     } else if (autoApplyAi) {
       handleSyncCaptions(newClip);
       handleGenerateOnScreenText(newClip, 'hook', '');
-    } else {
+    } else if (!isGamingHookMode) {
       handleSyncCaptions(newClip);
     }
   };
@@ -1660,6 +1666,7 @@ export default function App() {
           onScreenTextX: typeof clip.onScreenTextX === 'number' ? clip.onScreenTextX : undefined,
           onScreenTextY: typeof clip.onScreenTextY === 'number' ? clip.onScreenTextY : undefined,
           onScreenTexts: clip.onScreenTexts || [],
+          gamingHookBanner: clip.gamingHookBanner,
           sfxEnabled: Boolean(clip.sfxEnabled),
           sfxVolume: typeof clip.sfxVolume === 'number' ? clip.sfxVolume : 1,
           sfxCues: clip.sfxCues || [],

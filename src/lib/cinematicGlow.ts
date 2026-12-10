@@ -1,4 +1,4 @@
-import {
+import type {
   CaptionSize,
   CaptionWord,
   CinematicGlowConfig,
@@ -6,8 +6,8 @@ import {
   CinematicGlowFontWeight,
   CinematicGlowPresetId,
   CinematicGlowTimingCurve,
-} from '../types';
-import { hexToRgb, splitBeatIntoTwoLines } from './neonOutline';
+} from '../types.ts';
+import { hexToRgb, splitBeatIntoTwoLines } from './neonOutline.ts';
 
 export interface ResolvedCinematicGlowConfig {
   presetId: CinematicGlowPresetId;
@@ -61,6 +61,7 @@ export interface ResolvedCinematicGlowConfig {
   line1Color: string;
   line2Color: string;
   wordColors: Record<string, string>;
+  dynamicTextColors: boolean;
 }
 
 const VALID_FONTS = new Set<CinematicGlowFontFamily>([
@@ -75,10 +76,31 @@ const VALID_FONTS = new Set<CinematicGlowFontFamily>([
   'Noto Sans',
 ]);
 
+export const CINEMATIC_GLOW_MIX_CYCLE: ReadonlyArray<
+  Exclude<CinematicGlowPresetId, 'mix-all'>
+> = ['emerald-cinematic', 'electric-thunder', 'purple-monster'];
+
+export const CINEMATIC_GLOW_DYNAMIC_PALETTES: ReadonlyArray<{
+  line1Color: string;
+  line2Color: string;
+  line1GlowColor: string;
+  line2GlowColor: string;
+}> = [
+  { line1Color: '#FFFFFF', line2Color: '#6EE7B7', line1GlowColor: '#FFFFFF', line2GlowColor: '#34D399' },
+  { line1Color: '#E0F2FE', line2Color: '#22D3EE', line1GlowColor: '#BAE6FD', line2GlowColor: '#0EA5E9' },
+  { line1Color: '#FDF4FF', line2Color: '#C084FC', line1GlowColor: '#F5D0FE', line2GlowColor: '#9333EA' },
+  { line1Color: '#FEF08A', line2Color: '#4ADE80', line1GlowColor: '#FDE047', line2GlowColor: '#22C55E' },
+  { line1Color: '#BAE6FD', line2Color: '#FACC15', line1GlowColor: '#38BDF8', line2GlowColor: '#EAB308' },
+  { line1Color: '#FFE4E6', line2Color: '#F472B6', line1GlowColor: '#FDA4AF', line2GlowColor: '#EC4899' },
+  { line1Color: '#DCFCE7', line2Color: '#38BDF8', line1GlowColor: '#86EFAC', line2GlowColor: '#0284C7' },
+  { line1Color: '#FDE68A', line2Color: '#FB7185', line1GlowColor: '#F59E0B', line2GlowColor: '#F43F5E' },
+];
+
 const VALID_PRESETS = new Set<CinematicGlowPresetId>([
   'emerald-cinematic',
   'electric-thunder',
   'purple-monster',
+  'mix-all',
 ]);
 
 const REFERENCE_PRESETS: Record<CinematicGlowPresetId, ResolvedCinematicGlowConfig> = {
@@ -128,6 +150,7 @@ const REFERENCE_PRESETS: Record<CinematicGlowPresetId, ResolvedCinematicGlowConf
     line1Color: '#FFFFFF',
     line2Color: '#6EE7B7',
     wordColors: {},
+    dynamicTextColors: false,
   },
   'electric-thunder': {
     presetId: 'electric-thunder',
@@ -175,6 +198,7 @@ const REFERENCE_PRESETS: Record<CinematicGlowPresetId, ResolvedCinematicGlowConf
     line1Color: '#FFFFFF',
     line2Color: '#22D3EE',
     wordColors: {},
+    dynamicTextColors: false,
   },
   'purple-monster': {
     presetId: 'purple-monster',
@@ -222,6 +246,55 @@ const REFERENCE_PRESETS: Record<CinematicGlowPresetId, ResolvedCinematicGlowConf
     line1Color: '#FFFFFF',
     line2Color: '#A855F7',
     wordColors: {},
+    dynamicTextColors: false,
+  },
+  'mix-all': {
+    presetId: 'mix-all',
+    line1FontFamily: 'Poppins',
+    line2FontFamily: 'Poppins',
+    fontWeight: 'bold',
+    fontSize: 0.98,
+    line1Size: 1.0,
+    line2Size: 1.15,
+    letterSpacing: 0.07,
+    lineSpacing: 4,
+    uppercase: true,
+    glowEnabled: true,
+    separateGlowPerLine: true,
+    glowColor: '#34D399',
+    line1GlowColor: '#FFFFFF',
+    line2GlowColor: '#4ADE80',
+    glowIntensity: 1.22,
+    glowRadius: 18,
+    glowSpread: 1.16,
+    glowOpacity: 0.88,
+    glowBlur: 16,
+    shadowEnabled: false,
+    shadowColor: '#000000',
+    shadowOpacity: 0.65,
+    shadowBlur: 8,
+    shadowOffsetX: 0,
+    shadowOffsetY: 3,
+    strokeEnabled: false,
+    strokeColor: '#000000',
+    strokeThickness: 1.2,
+    strokeOpacity: 0.9,
+    wordRevealSpeed: 1.02,
+    entranceDuration: 0.23,
+    exitDuration: 0.28,
+    glowTransitionSpeed: 1.0,
+    animationTiming: 'ease-out',
+    holdDuration: 0.88,
+    lightningGraphicEnabled: true,
+    lightningGraphicScale: 1.0,
+    lightningGraphicOffsetX: 0,
+    lightningGraphicOffsetY: 0,
+    mainTextColor: '#FFFFFF',
+    secondaryTextColor: '#6EE7B7',
+    line1Color: '#FFFFFF',
+    line2Color: '#6EE7B7',
+    wordColors: {},
+    dynamicTextColors: true,
   },
 };
 
@@ -256,6 +329,14 @@ export const CINEMATIC_GLOW_PRESET_META: Array<{
     sampleLine1: 'I AM NOT',
     sampleLine2: 'A MONSTER',
     accentHex: '#A855F7',
+  },
+  {
+    id: 'mix-all',
+    label: 'Mix All 3 Styles',
+    subtitle: 'Cycles 3 Looks + Fresh Colors',
+    sampleLine1: 'GOD OF',
+    sampleLine2: 'THUNDER',
+    accentHex: '#22D3EE',
   },
 ];
 
@@ -478,7 +559,107 @@ export function resolveCinematicGlowConfig(
     line1Color: sanitizeHexColor(raw?.line1Color, mainTextColor),
     line2Color: sanitizeHexColor(raw?.line2Color, secondaryTextColor),
     wordColors: rawWordColors,
+    dynamicTextColors:
+      typeof raw?.dynamicTextColors === 'boolean' ? raw.dynamicTextColors : d.dynamicTextColors,
   };
+}
+
+/**
+ * Resolves the exact per-beat Cinematic Glow config for both live preview and FFmpeg export.
+ * When `presetId === 'mix-all'`, cycles forward cleanly across Emerald Cinematic -> Electric Thunder -> Purple Monster.
+ * When `dynamicTextColors` is enabled (always default true for 'mix-all', optional on any preset),
+ * rotates both Line 1 & Line 2 text and glow colors across caption beats so colors vary continuously.
+ */
+export function resolveCinematicGlowBeatConfig(
+  raw: CinematicGlowConfig | ResolvedCinematicGlowConfig | undefined | null,
+  beatIndex: number
+): ResolvedCinematicGlowConfig {
+  const baseCfg = resolveCinematicGlowConfig(raw);
+  const safeIdx = Math.max(0, Math.floor(Number.isFinite(beatIndex) ? beatIndex : 0));
+
+  let effective: ResolvedCinematicGlowConfig = baseCfg;
+
+  if (baseCfg.presetId === 'mix-all') {
+    const cycleId = CINEMATIC_GLOW_MIX_CYCLE[safeIdx % CINEMATIC_GLOW_MIX_CYCLE.length];
+    const presetCfg = getDefaultCinematicGlowConfig(cycleId);
+    const mixDefault = getDefaultCinematicGlowConfig('mix-all');
+    // Respect global user size/glow/shadow/stroke/motion tweaks while cycling each beat's signature fonts, spacing, & thunder effect
+    const sizeRatio = baseCfg.fontSize / Math.max(0.1, mixDefault.fontSize);
+    effective = {
+      ...presetCfg,
+      presetId: 'mix-all',
+      fontWeight: baseCfg.fontWeight,
+      fontSize: clampVal(presetCfg.fontSize * sizeRatio, 0.65, 1.65),
+      uppercase: baseCfg.uppercase,
+      glowEnabled: baseCfg.glowEnabled,
+      separateGlowPerLine: true,
+      glowIntensity: baseCfg.glowIntensity,
+      glowSpread: baseCfg.glowSpread,
+      glowOpacity: baseCfg.glowOpacity,
+      shadowEnabled: baseCfg.shadowEnabled,
+      shadowColor: baseCfg.shadowColor,
+      shadowOpacity: baseCfg.shadowOpacity,
+      shadowBlur: baseCfg.shadowBlur,
+      shadowOffsetX: baseCfg.shadowOffsetX,
+      shadowOffsetY: baseCfg.shadowOffsetY,
+      strokeEnabled: baseCfg.strokeEnabled,
+      strokeColor: baseCfg.strokeColor,
+      strokeThickness: baseCfg.strokeThickness,
+      strokeOpacity: baseCfg.strokeOpacity,
+      wordRevealSpeed: baseCfg.wordRevealSpeed,
+      entranceDuration: baseCfg.entranceDuration,
+      exitDuration: baseCfg.exitDuration,
+      glowTransitionSpeed: baseCfg.glowTransitionSpeed,
+      animationTiming: baseCfg.animationTiming,
+      holdDuration: baseCfg.holdDuration,
+      lightningGraphicEnabled:
+        baseCfg.lightningGraphicEnabled && presetCfg.lightningGraphicEnabled,
+      lightningGraphicScale: baseCfg.lightningGraphicScale,
+      lightningGraphicOffsetX: baseCfg.lightningGraphicOffsetX,
+      lightningGraphicOffsetY: baseCfg.lightningGraphicOffsetY,
+      wordColors: baseCfg.wordColors,
+      dynamicTextColors: baseCfg.dynamicTextColors,
+    };
+  }
+
+  if (effective.dynamicTextColors) {
+    const pal =
+      CINEMATIC_GLOW_DYNAMIC_PALETTES[safeIdx % CINEMATIC_GLOW_DYNAMIC_PALETTES.length];
+    effective = {
+      ...effective,
+      separateGlowPerLine: true,
+      mainTextColor: pal.line1Color,
+      secondaryTextColor: pal.line2Color,
+      line1Color: pal.line1Color,
+      line2Color: pal.line2Color,
+      glowColor: pal.line2GlowColor,
+      line1GlowColor: pal.line1GlowColor,
+      line2GlowColor: pal.line2GlowColor,
+    };
+  }
+
+  return effective;
+}
+
+export function buildCinematicGlowInRangeIndexMap(params: {
+  captions: Array<{ id: string; start: number; end: number }>;
+  clipStart: number;
+  clipEnd: number;
+  captionOffset?: number;
+}): Map<string, number> {
+  const { captions, clipStart, clipEnd, captionOffset = 0 } = params;
+  const out = new Map<string, number>();
+  let idx = 0;
+  for (const beat of captions) {
+    const adjStart = beat.start + captionOffset;
+    const adjEnd = beat.end + captionOffset;
+    if (adjEnd <= clipStart || adjStart >= clipEnd) continue;
+    const relStart = Math.max(0, adjStart - clipStart);
+    const relEnd = Math.min(clipEnd - clipStart, adjEnd - clipStart);
+    if (relEnd - relStart < 0.06) continue;
+    out.set(beat.id, idx++);
+  }
+  return out;
 }
 
 function getFontAdvanceRatio(font: CinematicGlowFontFamily): number {

@@ -150,6 +150,158 @@ function isSafeRemoteHttpsUrl(rawUrl: string): boolean {
   }
 }
 
+function getImageDimensions(filePath: string): { width: number; height: number } | null {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    const buf = Buffer.alloc(65536);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 24) return null;
+
+    // PNG signature + IHDR
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const w = buf.readUInt32BE(16);
+      const h = buf.readUInt32BE(20);
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+
+    // JPEG SOF0/SOF2
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let pos = 2;
+      while (pos + 9 < bytesRead) {
+        if (buf[pos] !== 0xff) {
+          pos++;
+          continue;
+        }
+        const marker = buf[pos + 1];
+        if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+          pos += 2;
+          continue;
+        }
+        const segLen = buf.readUInt16BE(pos + 2);
+        if (
+          marker === 0xc0 ||
+          marker === 0xc1 ||
+          marker === 0xc2 ||
+          marker === 0xc3
+        ) {
+          const h = buf.readUInt16BE(pos + 5);
+          const w = buf.readUInt16BE(pos + 7);
+          return w > 0 && h > 0 ? { width: w, height: h } : null;
+        }
+        if (segLen < 2) break;
+        pos += 2 + segLen;
+      }
+    }
+
+    // WebP RIFF/VP8X/VP8/VP8L
+    if (buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+      const chunk = buf.toString("ascii", 12, 16);
+      if (chunk === "VP8X" && bytesRead >= 30) {
+        const w = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+        const h = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      if (chunk === "VP8 " && bytesRead >= 30) {
+        const w = buf.readUInt16LE(26) & 0x3fff;
+        const h = buf.readUInt16LE(28) & 0x3fff;
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      if (chunk === "VP8L" && bytesRead >= 25) {
+        const bits = buf.readUInt32LE(21);
+        const w = (bits & 0x3fff) + 1;
+        const h = ((bits >> 14) & 0x3fff) + 1;
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function computePodcastWatermarkLayout(params: {
+  outW: number;
+  outH: number;
+  watermark: PodcastWatermarkConfig;
+  subtitles: PodcastSubtitleConfig;
+  logoPath?: string | null;
+}) {
+  const { outW, outH, watermark, subtitles, logoPath } = params;
+  const scaleFactor = outH / 1920;
+  const sz = clampNum(watermark.size ?? 1.0, 0.5, 2.0);
+  const labelParts = [
+    watermark.podcastName?.trim(),
+    watermark.watermarkText?.trim(),
+    watermark.socialHandle?.trim(),
+  ].filter(Boolean);
+  const label = labelParts.join("  •  ");
+  const logoDims = logoPath ? getImageDimensions(logoPath) : null;
+  const hasLogo = Boolean(logoPath && fs.existsSync(logoPath));
+
+  const wmFontPx = Math.max(Math.round(18 * scaleFactor), Math.round(22 * sz * scaleFactor));
+  const subY = Math.round(clampNum(subtitles.verticalPosPct, 12, 92) * (outH / 100));
+
+  let x = Math.round(outW / 2);
+  let y = Math.round(outH * 0.905);
+  let align: "left" | "center" | "right" = "center";
+
+  switch (watermark.position) {
+    case "above-subtitles":
+      y = Math.round(Math.max(48 * scaleFactor, subY - 108 * scaleFactor));
+      break;
+    case "below-subtitles":
+      y = Math.round(Math.min(outH - 44 * scaleFactor, subY + 108 * scaleFactor));
+      break;
+    case "bottom-center":
+      y = Math.round(outH - 42 * scaleFactor);
+      break;
+    case "top-left":
+      x = Math.round(48 * (outW / 1080));
+      y = Math.round(64 * scaleFactor);
+      align = "left";
+      break;
+    case "top-right":
+      x = Math.round(outW - 48 * (outW / 1080));
+      y = Math.round(64 * scaleFactor);
+      align = "right";
+      break;
+    case "bottom-left":
+      x = Math.round(48 * (outW / 1080));
+      y = Math.round(outH - 64 * scaleFactor);
+      align = "left";
+      break;
+    case "bottom-right":
+      x = Math.round(outW - 48 * (outW / 1080));
+      y = Math.round(outH - 64 * scaleFactor);
+      align = "right";
+      break;
+  }
+
+  const logoH = hasLogo ? Math.max(14, Math.round(36 * sz * scaleFactor)) : 0;
+  const logoAspect = logoDims ? logoDims.width / Math.max(1, logoDims.height) : 1.0;
+  const logoW = hasLogo ? Math.max(14, Math.round(logoH * logoAspect)) : 0;
+  const gap = hasLogo && label ? Math.round(16 * scaleFactor) : 0;
+  const textW = label ? Math.round(label.length * wmFontPx * 0.56) : 0;
+  const totalW = logoW + gap + textW;
+  const startX =
+    align === "left" ? x : align === "right" ? x - totalW : Math.round(x - totalW / 2);
+
+  return {
+    label,
+    hasLogo,
+    wmFontPx,
+    align,
+    x,
+    y,
+    startX,
+    logoW: logoW & ~1 || logoW,
+    logoH: logoH & ~1 || logoH,
+    gap,
+    textX: Math.round(startX + logoW + gap),
+  };
+}
+
 function mapAssFontFamily(family: PodcastSubtitleConfig["fontFamily"]): {
   assFont: string;
   scaleX: number;
@@ -160,11 +312,11 @@ function mapAssFontFamily(family: PodcastSubtitleConfig["fontFamily"]): {
     case "Liberation Sans":
       return { assFont: "Liberation Sans", scaleX: 100 };
     case "Bebas Neue":
-      return { assFont: "Noto Sans", scaleX: 82 };
+      return { assFont: "Bebas Neue", scaleX: 100 };
     case "Barlow Condensed":
-      return { assFont: "Noto Sans", scaleX: 88 };
+      return { assFont: "Barlow Condensed", scaleX: 100 };
     case "Poppins":
-      return { assFont: "Noto Sans", scaleX: 102 };
+      return { assFont: "Poppins", scaleX: 100 };
     case "Noto Sans":
     default:
       return { assFont: "Noto Sans", scaleX: 100 };
@@ -179,11 +331,12 @@ function buildPodcastAssContent(params: {
   dialogue: PodcastDialogueTurn[];
   subtitles: PodcastSubtitleConfig;
   watermark: PodcastWatermarkConfig;
+  logoPath?: string | null;
 }): string {
-  const { outW, outH, clipStart, clipEnd, dialogue, subtitles, watermark } = params;
+  const { outW, outH, clipStart, clipEnd, dialogue, subtitles, watermark, logoPath } = params;
   const { assFont, scaleX } = mapAssFontFamily(subtitles.fontFamily);
   const scaleFactor = outH / 1920;
-  const fontSizePx = Math.max(24, Math.round(subtitles.fontSize * scaleFactor));
+  const baseFontPx = Math.max(24, Math.round(subtitles.fontSize * scaleFactor));
   const outlinePx = subtitles.strokeEnabled
     ? Number((subtitles.strokeWidth * scaleFactor).toFixed(1))
     : 0;
@@ -204,7 +357,7 @@ function buildPodcastAssContent(params: {
       ? Math.round(outW - subtitles.safeMarginPx * (outW / 1080))
       : Math.round(outW / 2);
   const posY = Math.round(clampNum(subtitles.verticalPosPct, 12, 92) * (outH / 100));
-  const fspPx = Number((subtitles.letterSpacing * fontSizePx * 0.45).toFixed(1));
+  const fspPx = Number((subtitles.letterSpacing * baseFontPx * 0.45).toFixed(1));
 
   const mainAss = hexToAssColor(subtitles.mainTextColor, 1);
   const outlineAss = hexToAssColor(subtitles.strokeColor, subtitles.strokeEnabled ? 1 : 0);
@@ -215,9 +368,18 @@ function buildPodcastAssContent(params: {
       : hexToAssColor(subtitles.shadowColor, subtitles.shadowOpacity * 0.85);
   const borderStyle = bgBoxAlpha > 0.03 ? 3 : 1;
 
-  const wmSizePx = Math.max(16, Math.round(24 * clampNum(watermark.size, 0.5, 2.0) * scaleFactor));
-  const wmPrimary = hexToAssColor(watermark.color || "#FFFFFF", clampNum(watermark.opacity, 0.1, 1));
-  const wmOutline = hexToAssColor("#000000", clampNum(watermark.opacity * 0.7, 0.1, 0.8));
+  const wmLayout = computePodcastWatermarkLayout({
+    outW,
+    outH,
+    watermark,
+    subtitles,
+    logoPath,
+  });
+  const wmOp = clampNum(watermark.opacity, 0.1, 1);
+  const wmPrimary = hexToAssColor(watermark.color || "#FFFFFF", wmOp);
+  const wmOutline = hexToAssColor("#000000", clampNum(wmOp * 0.75, 0.1, 0.8));
+  const wmBord = Math.max(1, Number((1.4 * scaleFactor).toFixed(1)));
+  const wmShad = Math.max(1, Number((2.0 * scaleFactor).toFixed(1)));
 
   const lines: string[] = [
     "[Script Info]",
@@ -229,8 +391,8 @@ function buildPodcastAssContent(params: {
     "",
     "[V4+ Styles]",
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-    `Style: PodcastSub,${assFont},${fontSizePx},${mainAss},${mainAss},${outlineAss},${backAss},${boldFlag},0,0,0,${scaleX},100,${fspPx},0,${borderStyle},${outlinePx},${shadowPx},${alignCode},40,40,40,1`,
-    `Style: PodcastBrand,Noto Sans,${wmSizePx},${wmPrimary},${wmPrimary},${wmOutline},&H00000000,-1,0,0,0,100,100,2,0,5,1.5,1,24,24,24,1`,
+    `Style: PodcastSub,${assFont},${baseFontPx},${mainAss},${mainAss},${outlineAss},${backAss},${boldFlag},0,0,0,${scaleX},100,${fspPx},0,${borderStyle},${outlinePx},${shadowPx},${alignCode},40,40,40,1`,
+    `Style: PodcastBrand,Noto Sans,${wmLayout.wmFontPx},${wmPrimary},${wmPrimary},${wmOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${wmBord},${wmShad},5,24,24,24,1`,
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -262,6 +424,11 @@ function buildPodcastAssContent(params: {
       }
     }
     const sortedBounds = Array.from(boundariesSet).sort((a, b) => a - b);
+    const maxAllowedW = Math.max(120, outW * (clampNum(subtitles.maxWidthPct, 55, 95) / 100));
+    const widthFactor =
+      subtitles.fontFamily === "Bebas Neue" || subtitles.fontFamily === "Barlow Condensed"
+        ? 0.46
+        : 0.6;
 
     for (let i = 0; i < sortedBounds.length - 1; i++) {
       const relS = sortedBounds[i];
@@ -275,15 +442,26 @@ function buildPodcastAssContent(params: {
       });
       if (!frame || frame.lines.length === 0) continue;
 
+      let fitScale = 1.0;
+      for (const ln of frame.lines) {
+        const estW = ln.words.reduce((acc, wd, wi) => {
+          const charW = baseFontPx * wd.scale * widthFactor + fspPx;
+          return acc + wd.text.length * charW + (wi > 0 ? baseFontPx * 0.28 : 0);
+        }, 0);
+        if (estW > maxAllowedW) {
+          fitScale = Math.min(fitScale, maxAllowedW / estW);
+        }
+      }
+
       const lineStrings = frame.lines.map((ln) =>
         ln.words
           .map((w) => {
             const col = hexToAssColor(w.highlightHex, 1);
-            const popScaleX = Math.round(scaleX * w.scale);
-            const popScaleY = Math.round(100 * w.scale);
+            const popScaleX = Math.max(40, Math.round(scaleX * w.scale * fitScale));
+            const popScaleY = Math.max(40, Math.round(100 * w.scale * fitScale));
             const glowTag =
               w.isActive && subtitles.glowEnabled
-                ? `\\bord${Math.max(1.5, outlinePx).toFixed(1)}\\blur${(4 * subtitles.glowIntensity).toFixed(1)}`
+                ? `\\3c${hexToAssColor(subtitles.glowColor || w.highlightHex, 1)}\\bord${Math.max(1.5, outlinePx).toFixed(1)}\\blur${(4 * subtitles.glowIntensity).toFixed(1)}`
                 : "";
             return `{\\1c${col}\\fscx${popScaleX}\\fscy${popScaleY}${glowTag}}${escapeAssText(w.text)}`;
           })
@@ -297,59 +475,20 @@ function buildPodcastAssContent(params: {
     }
   }
 
-  // Render Podcast Branding Watermark Text
-  if (watermark.enabled) {
-    const labelParts = [
-      watermark.podcastName?.trim(),
-      watermark.watermarkText?.trim(),
-      watermark.socialHandle?.trim(),
-    ].filter(Boolean);
-    if (labelParts.length > 0) {
-      const labelText = escapeAssText(labelParts.join("  •  "));
-      let wx = Math.round(outW / 2);
-      let wy = Math.round(outH * 0.90);
-      let align = 5;
-      switch (watermark.position) {
-        case "above-subtitles":
-          wx = Math.round(outW / 2);
-          wy = Math.max(40, posY - Math.round(115 * scaleFactor));
-          align = 5;
-          break;
-        case "below-subtitles":
-          wx = Math.round(outW / 2);
-          wy = Math.min(outH - 36, posY + Math.round(115 * scaleFactor));
-          align = 5;
-          break;
-        case "bottom-center":
-          wx = Math.round(outW / 2);
-          wy = Math.round(outH - 56 * scaleFactor);
-          align = 5;
-          break;
-        case "top-left":
-          wx = Math.round(44 * (outW / 1080));
-          wy = Math.round(52 * scaleFactor);
-          align = 7;
-          break;
-        case "top-right":
-          wx = Math.round(outW - 44 * (outW / 1080));
-          wy = Math.round(52 * scaleFactor);
-          align = 9;
-          break;
-        case "bottom-left":
-          wx = Math.round(44 * (outW / 1080));
-          wy = Math.round(outH - 52 * scaleFactor);
-          align = 1;
-          break;
-        case "bottom-right":
-          wx = Math.round(outW - 44 * (outW / 1080));
-          wy = Math.round(outH - 52 * scaleFactor);
-          align = 3;
-          break;
-      }
-      lines.push(
-        `Dialogue: 3,0:00:00.00,${formatAssTime(clipEnd - clipStart)},PodcastBrand,,0,0,0,,{\\an${align}\\pos(${wx},${wy})}${labelText}`
-      );
-    }
+  // Render Podcast Branding Watermark Text aligned alongside optional logo
+  if (watermark.enabled && wmLayout.label) {
+    const labelText = escapeAssText(wmLayout.label);
+    const wx = wmLayout.hasLogo ? wmLayout.textX : wmLayout.x;
+    const assAlign = wmLayout.hasLogo
+      ? 4
+      : wmLayout.align === "left"
+      ? 4
+      : wmLayout.align === "right"
+      ? 6
+      : 5;
+    lines.push(
+      `Dialogue: 3,0:00:00.00,${formatAssTime(clipEnd - clipStart)},PodcastBrand,,0,0,0,,{\\an${assAlign}\\pos(${wx},${wmLayout.y})}${labelText}`
+    );
   }
 
   return lines.join("\n") + "\n";
@@ -1562,19 +1701,6 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
         if (!getFontsDir()) ensureFfmpegFonts();
         const fontsDir = getFontsDir();
 
-        // Write ASS karaoke + text branding
-        const assText = buildPodcastAssContent({
-          outW,
-          outH,
-          clipStart: safeStart,
-          clipEnd: safeEnd,
-          dialogue: short.dialogue || [],
-          subtitles: short.subtitles || createDefaultPodcastSubtitles(),
-          watermark: short.watermark || createDefaultPodcastWatermark(),
-        });
-        assPath = path.join(EXPORT_DIR, `pod_${exportId}.ass`);
-        fs.writeFileSync(assPath, assText, "utf-8");
-
         // Optional logo PNG
         if (short.watermark?.enabled && short.watermark.logoDataUrl) {
           const m = short.watermark.logoDataUrl.match(
@@ -1589,6 +1715,20 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
             }
           }
         }
+
+        // Write ASS karaoke + text branding (aware of logo dimensions for lockup spacing)
+        const assText = buildPodcastAssContent({
+          outW,
+          outH,
+          clipStart: safeStart,
+          clipEnd: safeEnd,
+          dialogue: short.dialogue || [],
+          subtitles: short.subtitles || createDefaultPodcastSubtitles(),
+          watermark: short.watermark || createDefaultPodcastWatermark(),
+          logoPath,
+        });
+        assPath = path.join(EXPORT_DIR, `pod_${exportId}.ass`);
+        fs.writeFileSync(assPath, assText, "utf-8");
 
         const fx: PodcastFxTrackConfig = short.fx || createDefaultPodcastFx();
         const bgHex = /^#[0-9a-f]{6}$/i.test(fx.backgroundColor || "")
@@ -1725,6 +1865,8 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
           interface ShotOverlayOp {
             relS: number;
             relE: number;
+            transition: PodcastShotSegment["transition"];
+            transitionDuration: number;
             sx: number;
             sy: number;
             sw: number;
@@ -1742,12 +1884,16 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
               speakers.find((sp) => sp.id === sh.secondarySpeakerId) ||
               speakers.find((sp) => sp.id !== spk1?.id) ||
               speakers[0];
+            const trType = sh.transition || "cut";
+            const trDur = clamp(Number(sh.transitionDuration ?? 0.16), 0.04, 0.6);
 
             if (sh.shotType === "full-frame") {
               const p = computeFullFramePlacement({ srcW, srcH, outW, outH, fitMode: "contain" });
               ops.push({
                 relS: sh.relS,
                 relE: sh.relE,
+                transition: trType,
+                transitionDuration: trDur,
                 sx: p.srcRect.x,
                 sy: p.srcRect.y,
                 sw: p.srcRect.w,
@@ -1771,6 +1917,8 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
                 ops.push({
                   relS: sh.relS,
                   relE: sh.relE,
+                  transition: trType,
+                  transitionDuration: trDur,
                   sx: p.srcRect.x,
                   sy: p.srcRect.y,
                   sw: p.srcRect.w,
@@ -1792,6 +1940,8 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
               ops.push({
                 relS: sh.relS,
                 relE: sh.relE,
+                transition: trType,
+                transitionDuration: trDur,
                 sx: p.srcRect.x,
                 sy: p.srcRect.y,
                 sw: p.srcRect.w,
@@ -1829,8 +1979,13 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
               const cy = clamp(Math.round(op.sy), 0, Math.max(0, srcH - ch));
               const dw = Math.max(16, Math.round(op.dw) & ~1);
               const dh = Math.max(16, Math.round(op.dh) & ~1);
+              const fadeInDur = Math.min(op.transitionDuration, Math.max(0.05, (op.relE - op.relS) * 0.45));
+              const fadeSuffix =
+                op.relS > 0.02 && op.transition === "crossfade"
+                  ? `,format=yuva420p,fade=t=in:st=${op.relS.toFixed(3)}:d=${fadeInDur.toFixed(3)}:alpha=1`
+                  : "";
               filterParts.push(
-                `[vs_${idx}]crop=${cw}:${ch}:${cx}:${cy},scale=${dw}:${dh}:flags=bicubic[op_${idx}]`
+                `[vs_${idx}]crop=${cw}:${ch}:${cx}:${cy},scale=${dw}:${dh}:flags=bicubic${fadeSuffix}[op_${idx}]`
               );
               const rgbNext = idx === ops.length - 1 ? "rgb_canvas" : `rgb_${idx + 1}`;
               filterParts.push(
@@ -1851,13 +2006,21 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
               );
               filterParts.push(`[rgb_canvas]format=yuva420p[rgb_y]`);
               filterParts.push(`[rgb_y][matte_g]alphamerge[spk_rgba]`);
-              const wantsShadow = speakers.some(
+              const shadowSpeakers = speakers.filter(
                 (sp) => sp.cutout.backgroundRemoval && sp.cutout.shadowEnabled && sp.cutout.shadowOpacity > 0.05
               );
-              if (wantsShadow) {
+              const shadowOpacity =
+                shadowSpeakers.length > 0
+                  ? clamp(
+                      shadowSpeakers.reduce((acc, s) => acc + s.cutout.shadowOpacity, 0) / shadowSpeakers.length,
+                      0.05,
+                      1
+                    )
+                  : 0;
+              if (shadowOpacity > 0.05) {
                 filterParts.push(`[spk_rgba]split[spk_fg][spk_s]`);
                 filterParts.push(
-                  `[spk_s]alphaextract,gblur=sigma=9,lut=y='val*0.52'[sh_a]`
+                  `[spk_s]alphaextract,gblur=sigma=9,lut=y='val*${shadowOpacity.toFixed(2)}'[sh_a]`
                 );
                 filterParts.push(
                   `color=c=#000000:s=${outW}x${outH}:r=${fps}:d=${clipDur.toFixed(
@@ -1900,13 +2063,8 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
           const td = clamp(br.item.transitionDuration ?? 0.24, 0.04, Math.max(0.05, br.dur / 2.5));
           const lbl = `broll_${idx}`;
           if (br.isImg) {
-            const upW = Math.round(outW * 1.12);
-            const upH = Math.round(outH * 1.12);
             filterParts.push(
-              `[${br.inputIdx}:v]scale=${upW}:${upH}:force_original_aspect_ratio=increase,crop=${upW}:${upH},zoompan=z='min(1.08,zoom+0.0007)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${Math.max(
-                1,
-                Math.round(br.dur * fps)
-              )}:s=${outW}x${outH}:fps=${fps},setsar=1,setpts=PTS-STARTPTS+${br.relS.toFixed(
+              `[${br.inputIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase,crop=${outW}:${outH},setsar=1,fps=${fps},setpts=PTS-STARTPTS+${br.relS.toFixed(
                 3
               )}/TB,format=yuva420p,fade=t=in:st=${br.relS.toFixed(3)}:d=${td.toFixed(
                 3
@@ -1934,30 +2092,29 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
           currentStageLabel = nextLbl;
         });
 
-        // Watermark Image Logo Overlay (if present)
+        // Watermark Image Logo Overlay (exact same horizontal lockup coordinates as preview)
         if (logoInputIdx !== -1 && short.watermark?.enabled) {
-          const wmSize = Math.round(74 * clampNum(short.watermark.size, 0.5, 2.0) * (outH / 1920));
+          const wmLayout = computePodcastWatermarkLayout({
+            outW,
+            outH,
+            watermark: short.watermark,
+            subtitles: short.subtitles || createDefaultPodcastSubtitles(),
+            logoPath,
+          });
           const wmOp = clampNum(short.watermark.opacity ?? 0.75, 0.1, 1.0);
           filterParts.push(
-            `[${logoInputIdx}:v]scale=${wmSize}:-1,format=rgba,colorchannelmixer=aa=${wmOp.toFixed(
+            `[${logoInputIdx}:v]scale=${wmLayout.logoW}:${wmLayout.logoH},format=rgba,colorchannelmixer=aa=${wmOp.toFixed(
               2
             )}[wm_logo]`
           );
-          const pos = short.watermark.position;
-          const xExpr =
-            pos === "top-left" || pos === "bottom-left"
-              ? `${Math.round(36 * (outW / 1080))}`
-              : pos === "top-right" || pos === "bottom-right"
-              ? `W-w-${Math.round(36 * (outW / 1080))}`
-              : `(W-w)/2`;
-          const yExpr =
-            pos === "top-left" || pos === "top-right"
-              ? `${Math.round(42 * (outH / 1920))}`
-              : pos === "above-subtitles"
-              ? `${Math.round(outH * (short.subtitles.verticalPosPct / 100) - 185 * (outH / 1920))}`
-              : `${Math.round(outH * 0.905 - wmSize / 2)}`;
+          const lx = clamp(Math.round(wmLayout.startX), 0, Math.max(0, outW - wmLayout.logoW));
+          const ly = clamp(
+            Math.round(wmLayout.y - wmLayout.logoH / 2),
+            0,
+            Math.max(0, outH - wmLayout.logoH)
+          );
           filterParts.push(
-            `[${currentStageLabel}][wm_logo]overlay=${xExpr}:${yExpr}:shortest=1[stage_wm]`
+            `[${currentStageLabel}][wm_logo]overlay=${lx}:${ly}:shortest=1[stage_wm]`
           );
           currentStageLabel = "stage_wm";
         }
@@ -2063,8 +2220,8 @@ export function registerPodcastRoutes(app: express.Express, deps: PodcastRoutesD
           clipId: short.id,
           clipTitle: short.title || "Podcast Short",
           filename,
-          downloadUrl: `/api/exports/download/${filename}`,
-          previewUrl: `/api/exports/preview/${filename}`,
+          downloadUrl: `/api/exports/${filename}?download=1`,
+          previewUrl: `/api/exports/${filename}`,
           aspectRatio,
           cropMode: "fill" as const,
           captionStyle: "clean" as const,

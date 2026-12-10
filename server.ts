@@ -36,8 +36,16 @@ import {
   buildCinematicGlowWordKey,
   computeCinematicGlowMetrics,
   getCinematicGlowTimeline,
+  resolveCinematicGlowBeatConfig,
   resolveCinematicGlowConfig,
 } from "./src/lib/cinematicGlow.ts";
+import {
+  DEFAULT_GAMING_HOOK_BANNER,
+  computeGamingHookBannerMetrics,
+  formatHookLinesFromText,
+  getGamingHookBannerWindow,
+  resolveGamingHookBannerConfig,
+} from "./src/lib/gamingHookBanner.ts";
 import { AI_EDIT_STYLES } from "./src/lib/autoEditTimeline.ts";
 import type {
   AiEditDecision,
@@ -46,7 +54,9 @@ import type {
   AutoEditEventType,
   AutoEditTransitionType,
   CinematicGlowConfig,
+  GamingHookBannerConfig,
   NeonOutlineConfig,
+  VideoMode,
 } from "./src/types.ts";
 
 const execFileAsync = promisify(execFile);
@@ -421,6 +431,7 @@ interface ClipCandidate {
   onScreenTextX?: number;
   onScreenTextY?: number;
   onScreenTexts?: OnScreenTextItem[];
+  gamingHookBanner?: GamingHookBannerConfig;
   sfxEnabled?: boolean;
   sfxVolume?: number;
   sfxCues?: SfxCue[];
@@ -446,7 +457,29 @@ type SfxId =
   | "anime-ahh"
   | "ding"
   | "boom"
-  | "core";
+  | "core"
+  | "heavenly-choir"
+  | "oh-my-gah"
+  | "ack-scream"
+  | "sicko-mode"
+  | "suspense-riser"
+  | "awkward-moment"
+  | "huh-cat"
+  | "cat-laugh"
+  | "spiderman-meme"
+  | "romance-swell"
+  | "explosion"
+  | "apple-pay"
+  | "ding-bright"
+  | "gunshot"
+  | "undertaker-bell"
+  | "anime-wow"
+  | "duck-squeak"
+  | "wrong-buzzer"
+  | "get-out"
+  | "screaming-chicken"
+  | "dexter-suspense"
+  | "among-us-reveal";
 
 type SfxIntensity = "subtle" | "balanced" | "hype";
 
@@ -479,6 +512,28 @@ const SFX_CATALOG_SERVER: Array<{
   { id: "spongebob-fail", label: "Fail Trombone", file: "public/assets/aistudio/spongebob-fail__1__7a21ade9.mp3", vibe: "Wasted / sad womp-womp, anticlimactic loss" },
   { id: "dry-fart", label: "Dry Fart", file: "public/assets/aistudio/dry-fart__1__11c2bbd0.mp3", vibe: "Comedic punchline, awkward silence breaker" },
   { id: "anime-ahh", label: "Anime Ahh", file: "public/assets/aistudio/anime-ahh_059c7e7e.mp3", vibe: "Exaggerated meme reaction, goofy surprise" },
+  { id: "apple-pay", label: "Apple Pay Chime", file: "public/assets/aistudio/applepay_44425ec6.mp3", vibe: "Clean transaction ding, money win, paid/verified moment" },
+  { id: "ding-bright", label: "Ding Bell (Bright)", file: "public/assets/aistudio/ding-sound-effect_2_bf9c08a6.mp3", vibe: "Lightbulb idea moment, clean point scored, crisp confirmation" },
+  { id: "explosion", label: "Explosion", file: "public/assets/aistudio/capcut-explosion-sound_59cf38ab.mp3", vibe: "Massive comedic boom, mind-blown moment, chaotic wipeout" },
+  { id: "gunshot", label: "Gunshot Impact", file: "public/assets/aistudio/gunshot-meme_e8274159.mp3", vibe: "Savage roast hit, instant knockout punchline, sharp shot" },
+  { id: "wrong-buzzer", label: "Wrong Buzzer", file: "public/assets/aistudio/wrong-answer-sound-effect_d8655fbe.mp3", vibe: "Incorrect take, game show buzzer fail, debunked claim" },
+  { id: "sicko-mode", label: "Sicko Mode", file: "public/assets/aistudio/the-beginning-of-sicko-mode-sound-effect-for-memes_xAcUeuI_6315e210.mp3", vibe: "Menacing dark synth drop, cold entrance, plot twist aura" },
+  { id: "undertaker-bell", label: "Undertaker Bell", file: "public/assets/aistudio/undertakers-bell_2UwFCIe_1c45d5f1.mp3", vibe: "Deadly ominous warning, someone is cooked, boss entrance" },
+  { id: "among-us-reveal", label: "Among Us Reveal", file: "public/assets/aistudio/among-us-role-reveal-sound_2a1a36e0.mp3", vibe: "Sus betrayal reveal, plot twist accusation, dramatic sting" },
+  { id: "suspense-riser", label: "Suspense Riser", file: "public/assets/aistudio/cinemaitc-suspense-riser_99e11064.mp3", vibe: "Tension buildup, dramatic countdown, high-stakes reveal" },
+  { id: "dexter-suspense", label: "Dexter Realization", file: "public/assets/aistudio/dexter-meme_4a716f2a.mp3", vibe: "Creepy plot-twist realization, suspicious glare, dark secret" },
+  { id: "get-out", label: "GET OUT!", file: "public/assets/aistudio/tuco-get-out_6142bc0b.mp3", vibe: "Instant kick-out, atrocious take, abrupt comedic interruption" },
+  { id: "huh-cat", label: "Huh? (Cat)", file: "public/assets/aistudio/huh-cat-meme_f260f5ec.mp3", vibe: "Confused what-did-you-say moment, baffled reaction, skeptical pause" },
+  { id: "cat-laugh", label: "Cat Laugh", file: "public/assets/aistudio/cat-laugh-meme-1_ddb7d4b5.mp3", vibe: "Mocking laugh, mischievous troll, funny fail reaction" },
+  { id: "anime-wow", label: "Anime Wow", file: "public/assets/aistudio/anime-wow-sound-effect_5118c619.mp3", vibe: "Amazed reaction, sparkly impressiveness, mind-blown praise" },
+  { id: "oh-my-gah", label: "Oh My Gah!", file: "public/assets/aistudio/oh-my-gah-osaka-no-background-music_12fd58af.mp3", vibe: "Comedic anime shock, adorable surprise, sudden plot twist" },
+  { id: "screaming-chicken", label: "Screaming Chicken", file: "public/assets/aistudio/chicken-on-tree-screaming_419e073e.mp3", vibe: "Unhinged panic scream, chaotic yelling, pure distress meme" },
+  { id: "ack-scream", label: "Ack Scream", file: "public/assets/aistudio/ack_6247b97b.mp3", vibe: "Sharp startled yelp, sudden pain or shock reaction" },
+  { id: "duck-squeak", label: "Duck Squeak", file: "public/assets/aistudio/duck-toy-sound_bcbc2386.mp3", vibe: "Silly bonk, playful censored bleep, lighthearted fail" },
+  { id: "awkward-moment", label: "Awkward Moment", file: "public/assets/aistudio/awkward-moment_f91ef5f8.mp3", vibe: "Dead silence after bad joke, cringe pause, uncomfortable beat" },
+  { id: "heavenly-choir", label: "Heavenly Choir", file: "public/assets/aistudio/heavenly-music-meme-mp3_31dd5075.mp3", vibe: "Angelic choir reveal, divine save, glorious clutch, wholesome glow" },
+  { id: "spiderman-meme", label: "Spiderman Sax", file: "public/assets/aistudio/spiderman-meme-song_a029a61b.mp3", vibe: "Smooth chill meme groove, caught red-handed, funny confrontation" },
+  { id: "romance-swell", label: "Romance Swell", file: "public/assets/aistudio/romanceeeeeeeeeeeeee_9c73d5f1.mp3", vibe: "Dramatic love/friendship moment, wholesome slow-mo, ironic romance" },
 ];
 
 const SFX_PATH_BY_ID = new Map<string, string>(
@@ -495,7 +550,7 @@ interface TranscriptLine {
 interface ProjectInternal {
   id: string;
   userId?: string;
-  videoMode?: "standard" | "streamer";
+  videoMode?: VideoMode;
   autoEditStyle?: AiEditStyle;
   originalName: string;
   filePath: string;
@@ -513,7 +568,7 @@ interface ProjectInternal {
   summary?: string;
   analyzedAt?: string;
   analysisSettings?: {
-    videoMode?: "standard" | "streamer";
+    videoMode?: VideoMode;
     autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration?: number;
@@ -570,7 +625,7 @@ interface SavedClipPreset {
   id: string;
   name: string;
   createdAt: string;
-  settings: Partial<ClipCandidate> & { videoMode?: "standard" | "streamer" };
+  settings: Partial<ClipCandidate> & { videoMode?: VideoMode };
 }
 
 interface UserRecord {
@@ -967,6 +1022,11 @@ function sanitizePreset(raw: unknown): SavedClipPreset | null {
   };
 }
 
+function normalizeVideoMode(raw: unknown, fallback: VideoMode = "standard"): VideoMode {
+  if (raw === "streamer" || raw === "gaming-hook" || raw === "standard") return raw;
+  return fallback;
+}
+
 function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettings"] | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const s = raw as Record<string, unknown>;
@@ -990,7 +1050,7 @@ function sanitizeAnalysisSettings(raw: unknown): ProjectInternal["analysisSettin
       ? s.autoEditStyle
       : undefined;
   return {
-    videoMode: s.videoMode === "streamer" ? "streamer" : "standard",
+    videoMode: normalizeVideoMode(s.videoMode),
     autoEditStyle,
     targetDuration,
     minDuration,
@@ -1847,6 +1907,7 @@ function buildAssContent(opts: {
   onScreenTextX?: number;
   onScreenTextY?: number;
   onScreenTexts?: OnScreenTextItem[];
+  gamingHookBanner?: GamingHookBannerConfig;
   splitRatio?: number;
   endingEffect?: "none" | "busted" | "wasted" | "tbc";
   endingEmoji?: string;
@@ -1923,6 +1984,7 @@ function buildAssContent(opts: {
     onScreenTextX,
     onScreenTextY,
     onScreenTexts = [],
+    gamingHookBanner,
     splitRatio,
     endingEffect = "none",
     endingEmoji = "",
@@ -2127,6 +2189,11 @@ function buildAssContent(opts: {
   const stylePrimary = animation === "karaoke" && mode === "phrase" ? highlightAss : primaryColor;
   const styleSecondary = animation === "karaoke" && mode === "phrase" ? primaryColor : "&H000000FF";
 
+  const capMarginH = Math.max(24, Math.round(outW * 0.06));
+  const osMarginH = Math.max(24, Math.round(outW * 0.05));
+  const tbcStampFontSize = Math.round(50 * scaleFactor);
+  const tbcStampOutline = Math.max(8, Math.round(14 * scaleFactor));
+
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: ${outW}
@@ -2137,14 +2204,16 @@ YCbCr Matrix: TV.709
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,${fontName},${fontSize},${stylePrimary},${styleSecondary},${outlineColor},${backColor},${bold},0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},${alignment},64,64,${marginV},1
-Style: DefaultGlow,${fontName},${fontSize},${capGlowPrimary},&H000000FF,${capGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${alignment},64,64,${marginV},1
-Style: OnScreen,Noto Sans,${osFontSize},${osPrimary},&H000000FF,${osOutlineCol},${osBackCol},-1,0,0,0,100,100,0,0,${osBorderStyle},${osOutline},${osShadow},${osAlign},64,64,${osMarginV},1
-Style: OnScreenGlow,Noto Sans,${osFontSize},${osGlowPrimary},&H000000FF,${osGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${osAlign},64,64,${osMarginV},1
+Style: Default,${fontName},${fontSize},${stylePrimary},${styleSecondary},${outlineColor},${backColor},${bold},0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},${alignment},${capMarginH},${capMarginH},${marginV},1
+Style: DefaultGlow,${fontName},${fontSize},${capGlowPrimary},&H000000FF,${capGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${alignment},${capMarginH},${capMarginH},${marginV},1
+Style: OnScreen,Noto Sans,${osFontSize},${osPrimary},&H000000FF,${osOutlineCol},${osBackCol},-1,0,0,0,100,100,0,0,${osBorderStyle},${osOutline},${osShadow},${osAlign},${osMarginH},${osMarginH},${osMarginV},1
+Style: OnScreenGlow,Noto Sans,${osFontSize},${osGlowPrimary},&H000000FF,${osGlowOutline},&H00000000,-1,0,0,0,100,100,0,0,1,${aeGlowBord},0,${osAlign},${osMarginH},${osMarginH},${osMarginV},1
 Style: ViralStamp,Liberation Serif,${stampFontSize},&H00C87AF4,&H000000FF,&H00120B08,&H90000000,-1,0,0,0,100,100,2,0,1,${stampOutline},${Math.max(3, Math.round(4 * scaleFactor))},5,32,32,20,1
+Style: ViralStampTbc,Liberation Serif,${tbcStampFontSize},&H004DD3FC,&H000000FF,&H40000000,&H40000000,-1,0,0,0,100,100,3,0,3,${tbcStampOutline},0,5,32,32,20,1
 Style: PinnedTag,Noto Sans,${tagFontSize},&H00C87AF4,&H000000FF,&H00090D11,&H80000000,-1,0,0,0,100,100,1,0,1,${Math.max(3, Math.round(4 * scaleFactor))},2,2,32,32,${Math.round(outH * 0.055)},1
 Style: Watermark,Noto Sans,${wmFontSize},&H${wmAlphaHex}FFFFFF,&H000000FF,&H${wmAlphaHex}090D11,&H00000000,-1,0,0,0,100,100,0.5,0,1,${Math.max(2, Math.round(2.5 * scaleFactor))},${Math.max(1, Math.round(2 * scaleFactor))},${wmAlign},${wmMargin},${wmMargin},${wmMargin},1
 Style: NeonBase,Liberation Sans,${fontSize},&H00FFFFFF,&H000000FF,&H00FFFFFF,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,32,32,20,1
+Style: GamingHook,Barlow Condensed,42,&H00000000,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,0,0,5,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -2401,6 +2470,58 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
   const totalClipDur = Math.max(0.5, clipEnd - clipStart);
 
+  // Reference-Matched Top Static Hook Banner (Gaming Mode — Layer 12, static, no border/shadow/animation)
+  const resolvedHookBanner = resolveGamingHookBannerConfig(gamingHookBanner);
+  if (resolvedHookBanner.enabled && resolvedHookBanner.text.trim()) {
+    const win = getGamingHookBannerWindow(resolvedHookBanner, totalClipDur);
+    if (win.end - win.start >= 0.05) {
+      const ghMetrics = computeGamingHookBannerMetrics({
+        width: outW,
+        height: outH,
+        cfg: resolvedHookBanner,
+      });
+      if (ghMetrics.lines.length > 0) {
+        const rawX = Math.round(ghMetrics.bannerX);
+        const rawY = Math.round(ghMetrics.bannerY);
+        const clipX = Math.max(0, Math.min(outW, rawX));
+        const clipY = Math.max(0, Math.min(outH, rawY));
+        const clipR = Math.max(0, Math.min(outW, rawX + Math.round(ghMetrics.bannerW)));
+        const clipB = Math.max(0, Math.min(outH, rawY + Math.round(ghMetrics.bannerH)));
+        if (clipR > clipX && clipB > clipY) {
+          const assAlign =
+            resolvedHookBanner.textAlign === "left"
+              ? 4
+              : resolvedHookBanner.textAlign === "right"
+              ? 6
+              : 5;
+          const hookColorTag = `${hexToAssBgr(resolvedHookBanner.textColor, 0).replace(/^&H00/, "&H")}&`;
+          const hookFontTags =
+            resolvedHookBanner.fontFamily === "Barlow Condensed"
+              ? resolvedHookBanner.fontWeight === "semibold"
+                ? "\\fnBarlow Condensed SemiBold\\b0"
+                : "\\fnBarlow Condensed\\b1"
+              : resolvedHookBanner.fontFamily === "Poppins"
+              ? resolvedHookBanner.fontWeight === "semibold"
+                ? "\\fnPoppins SemiBold\\b0"
+                : "\\fnPoppins\\b1"
+              : resolvedHookBanner.fontFamily === "Bebas Neue"
+              ? "\\fnBebas Neue\\b0"
+              : resolvedHookBanner.fontFamily === "Noto Sans"
+              ? "\\fnNoto Sans\\b1"
+              : "\\fnLiberation Sans\\b1";
+          const startAss = formatAssTime(win.start);
+          const endAss = formatAssTime(win.end);
+          ghMetrics.lines.forEach((lineText, li) => {
+            const lineY = ghMetrics.lineCentersY[li];
+            lines.push(
+              `Dialogue: 12,${startAss},${endAss},GamingHook,,0,0,0,,{\\an${assAlign}\\q2\\pos(${ghMetrics.anchorX.toFixed(1)},${lineY.toFixed(1)})${hookFontTags}\\fs${ghMetrics.fontPx.toFixed(1)}\\fsp${ghMetrics.letterSpacingPx.toFixed(2)}\\1c${hookColorTag}\\bord0\\shad0\\clip(${clipX},${clipY},${clipR},${clipB})}${escapeAssText(lineText)}`
+            );
+          });
+        }
+      }
+    }
+  }
+
   if (pinnedTag && pinnedTag.trim()) {
     lines.push(
       `Dialogue: 2,${formatAssTime(0)},${formatAssTime(totalClipDur)},PinnedTag,,0,0,0,,{\\fad(180,150)}${escapeAssText(pinnedTag.trim().toUpperCase())}`
@@ -2426,13 +2547,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         ? "&H00EAECEF&"
         : endingEffect === "wasted"
         ? "&H004A4AEF&"
-        : "&H0024BFFB&";
-    const stampY = Math.round(outH * 0.66);
-    const emojiY = Math.round(outH * 0.52);
+        : "&H004DD3FC&";
+    const hasEmoji = Boolean(endingEmoji && endingEmoji.trim());
+    const stampY = Math.round(outH * (hasEmoji ? 0.58 : 0.53));
+    const emojiY = Math.round(outH * 0.46);
+    const stampStyleName = endingEffect === "tbc" ? "ViralStampTbc" : "ViralStamp";
     lines.push(
-      `Dialogue: 3,${formatAssTime(fxStart)},${formatAssTime(totalClipDur)},ViralStamp,,0,0,0,,{\\pos(${centerX},${stampY})\\c${stampCol}\\fscx175\\fscy175\\blur5\\alpha&H99&\\t(0,160,\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(stampText)}`
+      `Dialogue: 3,${formatAssTime(fxStart)},${formatAssTime(totalClipDur)},${stampStyleName},,0,0,0,,{\\pos(${centerX},${stampY})\\c${stampCol}\\fscx175\\fscy175\\blur5\\alpha&H99&\\t(0,160,\\fscx100\\fscy100\\blur0\\alpha&H00&)}${escapeAssText(stampText)}`
     );
-    if (endingEmoji && endingEmoji.trim()) {
+    if (hasEmoji) {
       lines.push(
         `Dialogue: 3,${formatAssTime(fxStart)},${formatAssTime(totalClipDur)},ViralStamp,,0,0,0,,{\\fnNoto Color Emoji\\fs${Math.round(92 * scaleFactor)}\\bord0\\shad0\\pos(${centerX},${emojiY})\\fscx70\\fscy70\\t(0,140,\\fscx110\\fscy110)\\t(140,220,\\fscx100\\fscy100)}${escapeAssText(endingEmoji.trim())}`
       );
@@ -2543,6 +2666,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     let lastSingleWordEnd = 0;
     const reactionPalette = ["&H005EE522", "&H004444EF", "&H0015CCFA", "&H00F8BD38"];
     let beatPaletteIdx = 0;
+    let cgBeatIdx = 0;
     for (const beat of captions) {
       const adjStart = beat.start + offset;
       const adjEnd = beat.end + offset;
@@ -2905,7 +3029,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
       }
 
       if (animation === "cinematic-glow") {
-        const cgCfg = resolveCinematicGlowConfig(cinematicGlowConfig);
+        const cgCfg = resolveCinematicGlowBeatConfig(cinematicGlowConfig, cgBeatIdx++);
         const { line1, line2 } = splitBeatIntoTwoLines(beat);
         if (!line1 && !line2) continue;
 
@@ -3655,7 +3779,8 @@ function computeFillCropFilter(
   outW: number,
   outH: number,
   focusX: number,
-  scaleFlags = "bicubic"
+  scaleFlags = "bicubic",
+  focusY = 0.5
 ) {
   const srcRatio = srcW / srcH;
   const outRatio = outW / outH;
@@ -3667,8 +3792,70 @@ function computeFillCropFilter(
   } else {
     const scaledH = Math.max(outH, even((srcH * outW) / srcW));
     const maxCropY = Math.max(0, scaledH - outH);
-    const cropY = Math.round(maxCropY * 0.35);
+    const cropY = Math.round(maxCropY * clamp(focusY, 0, 1));
     return `scale=${outW}:${scaledH}:flags=${scaleFlags}:in_color_matrix=auto:out_color_matrix=bt709,crop=${outW}:${outH}:0:${cropY},setsar=1`;
+  }
+}
+
+function computeDynamicFillCropFilter(params: {
+  srcW: number;
+  srcH: number;
+  outW: number;
+  outH: number;
+  defaultFocusX: number;
+  defaultFocusY?: number;
+  clipStart: number;
+  clipDur: number;
+  aiEditDecisions?: AiEditDecision[];
+}) {
+  const {
+    srcW,
+    srcH,
+    outW,
+    outH,
+    defaultFocusX,
+    defaultFocusY = 0.5,
+    clipStart,
+    clipDur,
+    aiEditDecisions = [],
+  } = params;
+  const focusXWindows: Array<{ s: number; e: number; val: number }> = [];
+  const focusYWindows: Array<{ s: number; e: number; val: number }> = [];
+  for (const d of aiEditDecisions) {
+    if (!d || d.enabled === false) continue;
+    if (d.targetPane === "top" || d.targetPane === "bottom") continue;
+    if (d.endTime <= clipStart || d.startTime >= clipStart + clipDur) continue;
+    if (d.type !== "zoom" && d.type !== "punch-in" && d.type !== "reaction" && d.type !== "crop") continue;
+    const s = Math.max(0, Number(d.startTime) - clipStart);
+    const e = Math.min(clipDur, Math.max(s + 0.08, Number(d.endTime) - clipStart));
+    if (typeof d.targetX === "number") {
+      focusXWindows.push({ s, e, val: clamp(d.targetX, 0.05, 0.95) });
+    }
+    if (typeof d.targetY === "number") {
+      focusYWindows.push({ s, e, val: clamp(d.targetY, 0.05, 0.95) });
+    }
+  }
+  if (focusXWindows.length === 0 && focusYWindows.length === 0) {
+    return computeFillCropFilter(srcW, srcH, outW, outH, defaultFocusX, "bicubic", defaultFocusY);
+  }
+  let fxExpr = clamp(defaultFocusX, 0, 1).toFixed(3);
+  for (let i = focusXWindows.length - 1; i >= 0; i--) {
+    const w = focusXWindows[i];
+    fxExpr = `if(between(t\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})\\,${w.val.toFixed(3)}\\,${fxExpr})`;
+  }
+  let fyExpr = clamp(defaultFocusY, 0, 1).toFixed(3);
+  for (let i = focusYWindows.length - 1; i >= 0; i--) {
+    const w = focusYWindows[i];
+    fyExpr = `if(between(t\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})\\,${w.val.toFixed(3)}\\,${fyExpr})`;
+  }
+  const srcRatio = srcW / srcH;
+  const outRatio = outW / outH;
+  if (srcRatio > outRatio) {
+    const scaledW = Math.max(outW, even((srcW * outH) / srcH));
+    return `scale=${scaledW}:${outH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,crop=w=${outW}:h=${outH}:x='(${scaledW - outW})*(${fxExpr})':y=0,setsar=1`;
+  } else {
+    const scaledH = Math.max(outH, even((srcH * outW) / srcW));
+    return `scale=${outW}:${scaledH}:flags=bicubic:in_color_matrix=auto:out_color_matrix=bt709,crop=w=${outW}:h=${outH}:x=0:y='(${scaledH - outH})*(${fyExpr})',setsar=1`;
   }
 }
 
@@ -3910,6 +4097,7 @@ function buildViralFxFilters(opts: {
   const focusYWindows: Array<{ s: number; e: number; val: number }> = [];
   const decisionShakeWindows: Array<{ s: number; e: number }> = [];
   const glitchWindows: Array<{ s: number; e: number }> = [];
+  const blurWindows: Array<{ s: number; e: number }> = [];
   const fadeBlackWindows: Array<{ s: number; e: number }> = [];
   const decisionFlashEvents: Array<{ start: number; end: number; color: "green" | "red" | "gold" }> = [];
 
@@ -3969,12 +4157,14 @@ function buildViralFxFilters(opts: {
         stageZoomTerms.push(
           `0.24*between(it\\,${s.toFixed(2)}\\,${tEnd.toFixed(2)})*sin(PI*(it-${s.toFixed(2)})/${tDur.toFixed(2)})`
         );
+        blurWindows.push({ s, e: Math.min(tEnd, s + 0.16) });
       } else if (tType === "flash-cut") {
         decisionFlashEvents.push({
           start: s,
           end: tEnd,
           color: d.flashColor === "green" ? "green" : d.flashColor === "red" ? "red" : "gold",
         });
+        blurWindows.push({ s, e: Math.min(tEnd, s + 0.14) });
       } else if (tType === "glitch") {
         glitchWindows.push({ s, e: tEnd });
         decisionShakeWindows.push({ s, e: tEnd });
@@ -3988,8 +4178,10 @@ function buildViralFxFilters(opts: {
         stageZoomTerms.push(
           `0.16*between(it\\,${s.toFixed(2)}\\,${tEnd.toFixed(2)})*sin(PI*(it-${s.toFixed(2)})/${Math.max(0.08, tEnd - s).toFixed(2)})`
         );
+        blurWindows.push({ s, e: Math.min(tEnd, s + 0.14) });
       } else if (d.transitionType === "flash-cut") {
         decisionFlashEvents.push({ start: s, end: tEnd, color: "gold" });
+        blurWindows.push({ s, e: Math.min(tEnd, s + 0.12) });
       }
     }
   }
@@ -4034,7 +4226,7 @@ function buildViralFxFilters(opts: {
               .map((w) => `between(it\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
               .join("+")}))`
           : "1";
-      const zExpr = allZoomTerms.length > 0 ? `min(2.35\\,1+${rawZoomDelta}*${unchangedMask})` : "1.02";
+      const zExpr = allZoomTerms.length > 0 ? `min(2.35\\,1+${rawZoomDelta}*${unchangedMask})` : "1";
 
       let fxExpr = "0.5";
       for (let i = focusXWindows.length - 1; i >= 0; i--) {
@@ -4233,6 +4425,23 @@ function buildViralFxFilters(opts: {
     }
   }
 
+  // Glitch chromatic RGB shift & Whip-Zoom / Flash-Cut transient blur
+  if (glitchWindows.length > 0) {
+    const gEnable = glitchWindows
+      .slice(0, 8)
+      .map((w) => `between(t\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
+      .join("+");
+    const shiftPx = Math.max(4, Math.round(outW * 0.008));
+    filters.push(`rgbashift=rh=${shiftPx}:bh=-${shiftPx}:enable='${gEnable}'`);
+  }
+  if (blurWindows.length > 0) {
+    const bEnable = blurWindows
+      .slice(0, 8)
+      .map((w) => `between(t\\,${w.s.toFixed(2)}\\,${w.e.toFixed(2)})`)
+      .join("+");
+    filters.push(`gblur=sigma=3.2:enable='${bEnable}'`);
+  }
+
   // Fade-black transitions
   for (const fb of fadeBlackWindows.slice(0, 8)) {
     const tDur = Math.max(0.12, fb.e - fb.s);
@@ -4265,7 +4474,7 @@ function buildViralFxFilters(opts: {
 async function analyzeVideoOffline(
   project: ProjectInternal,
   settings: {
-    videoMode?: "standard" | "streamer";
+    videoMode?: VideoMode;
     autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
@@ -4368,7 +4577,8 @@ async function analyzeVideoOffline(
   }
 
   const activeVideoMode = settings.videoMode || project.videoMode || "standard";
-  const autoApplyEdits = settings.autoApplyAiEdits !== false;
+  const isGamingHookMode = activeVideoMode === "gaming-hook";
+  const autoApplyEdits = !isGamingHookMode && settings.autoApplyAiEdits !== false;
   const autoSfx = autoApplyEdits && settings.autoSfx !== false;
   const baseName = project.originalName.replace(/\.[^.]+$/, "").slice(0, 32) || "Clip";
 
@@ -4431,7 +4641,7 @@ async function analyzeVideoOffline(
       endingEffect: activeVideoMode === "streamer" ? "busted" : "none",
       endingEmoji: activeVideoMode === "streamer" ? "😂" : "",
       captionStyle: autoApplyEdits ? (activeVideoMode === "streamer" ? "speed-viral" : "hormozi") : "none",
-      captionAnimation: activeVideoMode === "streamer" ? "blur-slam" : "word-pop",
+      captionAnimation: isGamingHookMode ? "none" : activeVideoMode === "streamer" ? "blur-slam" : "word-pop",
       captionMode: "phrase",
       captionOffset: 0,
       captionPosition: activeVideoMode === "streamer" ? "middle" : "bottom",
@@ -4452,6 +4662,13 @@ async function analyzeVideoOffline(
             },
           ]
         : [],
+      gamingHookBanner: isGamingHookMode
+        ? {
+            ...DEFAULT_GAMING_HOOK_BANNER,
+            enabled: true,
+            text: formatHookLinesFromText(banner),
+          }
+        : undefined,
       sfxEnabled: autoSfx,
       sfxCues: autoSfx
         ? [
@@ -4482,7 +4699,7 @@ async function analyzeVideoOffline(
 async function analyzeWithGemini(
   project: ProjectInternal,
   settings: {
-    videoMode?: "standard" | "streamer";
+    videoMode?: VideoMode;
     autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
@@ -4530,7 +4747,7 @@ async function analyzeWithGemini(
 async function analyzeWithGeminiInner(
   project: ProjectInternal,
   settings: {
-    videoMode?: "standard" | "streamer";
+    videoMode?: VideoMode;
     autoEditStyle?: AiEditStyle;
     targetDuration: "auto" | "7-17s" | "short" | "medium" | "long";
     minDuration: number;
@@ -4779,11 +4996,14 @@ async function analyzeWithGeminiInner(
         : "";
 
     const activeVideoMode = settings.videoMode || project.videoMode || "standard";
+    const isGamingHookWorkflow = activeVideoMode === "gaming-hook";
     const willAutoAlignClips = settings.autoApplyAiEdits !== false && project.hasAudio;
     const promptText = `You are an elite viral short-form video editor (like Opus Clip).
 Creator Format Mode: ${
       activeVideoMode === "streamer"
         ? "Streamer / Reaction Clip (prioritize hype gaming/facecam reactions, rage/clutch swings, funny banter, and dual-cam highlights)"
+        : activeVideoMode === "gaming-hook"
+        ? "Gaming Hook Short (prioritize strong standalone gaming/cinematic moments with a punchy two-line POV/hook headline for a clean top white static bar and natural unedited footage)"
         : "Voiceover / Reels Clip (prioritize strong spoken voiceover hooks, storytelling payoffs, sharp reveals, and clean standalone lessons)"
     }.
 Analyze the provided video (${project.duration.toFixed(2)} seconds total, resolution ${project.width}x${project.height}, sampled visual frames at timestamps: [${frameTimestamps.join(", ")}]s).
@@ -5006,7 +5226,7 @@ Instructions:
         })
         .filter((b) => b.text.length > 0);
 
-      const autoApplyAiEdits = settings.autoApplyAiEdits !== false;
+      const autoApplyAiEdits = !isGamingHookWorkflow && settings.autoApplyAiEdits !== false;
       const autoSfx = settings.autoSfx !== false;
       const clipStartNum = Number(startTime.toFixed(2));
       const clipEndNum = Number(endTime.toFixed(2));
@@ -5036,36 +5256,36 @@ Instructions:
         reason: String(c.reason || "").trim(),
         focusX: clamp(Number(c.focusX ?? 0.5), 0, 1),
         aspectRatio: settings.aspectRatio,
-        cropMode: (settings.videoMode || project.videoMode) === "streamer" ? "split" : "fill",
+        cropMode: activeVideoMode === "streamer" ? "split" : "fill",
         splitRatio: 0.44,
-        splitDivider: (settings.videoMode || project.videoMode) !== "streamer",
+        splitDivider: activeVideoMode !== "streamer",
         colorGrade: autoApplyAiEdits
-          ? (settings.videoMode || project.videoMode) === "streamer"
+          ? activeVideoMode === "streamer"
             ? "speed-crisp"
             : "viral-hdr"
           : "none",
         sharpness: autoApplyAiEdits
-          ? (settings.videoMode || project.videoMode) === "streamer"
+          ? activeVideoMode === "streamer"
             ? 65
             : 35
           : 0,
-        ccBrightness: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 2 : 0,
-        ccContrast: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 10 : 0,
-        ccSaturation: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 12 : 0,
+        ccBrightness: activeVideoMode === "streamer" && autoApplyAiEdits ? 2 : 0,
+        ccContrast: activeVideoMode === "streamer" && autoApplyAiEdits ? 10 : 0,
+        ccSaturation: activeVideoMode === "streamer" && autoApplyAiEdits ? 12 : 0,
         beatPulse: autoApplyAiEdits,
-        impactShake: autoApplyAiEdits && (settings.videoMode || project.videoMode) === "streamer",
-        impactFlash: autoApplyAiEdits && (settings.videoMode || project.videoMode) === "streamer",
-        endingEffect: (settings.videoMode || project.videoMode) === "streamer" ? "busted" : "none",
-        endingEmoji: (settings.videoMode || project.videoMode) === "streamer" ? "😂" : "",
+        impactShake: autoApplyAiEdits && activeVideoMode === "streamer",
+        impactFlash: autoApplyAiEdits && activeVideoMode === "streamer",
+        endingEffect: activeVideoMode === "streamer" ? "busted" : "none",
+        endingEmoji: activeVideoMode === "streamer" ? "😂" : "",
         captionStyle: autoApplyAiEdits
-          ? (settings.videoMode || project.videoMode) === "streamer"
+          ? activeVideoMode === "streamer"
             ? "speed-viral"
             : "hormozi"
           : "none",
-        captionAnimation: (settings.videoMode || project.videoMode) === "streamer" ? "blur-slam" : "word-pop",
+        captionAnimation: isGamingHookWorkflow ? "none" : activeVideoMode === "streamer" ? "blur-slam" : "word-pop",
         captionMode: "phrase",
         captionOffset: 0,
-        captionPosition: (settings.videoMode || project.videoMode) === "streamer" ? "middle" : "bottom",
+        captionPosition: activeVideoMode === "streamer" ? "middle" : "bottom",
         captionSize: "md",
         onScreenTextEnabled: autoApplyAiEdits,
         onScreenTextStyle: "white-box",
@@ -5083,6 +5303,15 @@ Instructions:
               },
             ]
           : [],
+        gamingHookBanner: isGamingHookWorkflow
+          ? {
+              ...DEFAULT_GAMING_HOOK_BANNER,
+              enabled: true,
+              text: formatHookLinesFromText(
+                clipHookStr || clipTitleStr || DEFAULT_GAMING_HOOK_BANNER.text
+              ),
+            }
+          : undefined,
         sfxEnabled: autoApplyAiEdits && autoSfx,
         sfxCues: [],
         captions,
@@ -5143,7 +5372,7 @@ Instructions:
           // Ignore thumbnail error
         }
 
-        const autoApplyAiEdits = settings.autoApplyAiEdits !== false;
+        const autoApplyAiEdits = !isGamingHookWorkflow && settings.autoApplyAiEdits !== false;
         const autoSfx = settings.autoSfx !== false;
         const fbTitle = `Highlight Segment ${normalizedClips.length + 1}`;
 
@@ -5159,36 +5388,36 @@ Instructions:
           reason: "Added to satisfy the minimum clip count setting across uncovered video moments.",
           focusX: 0.5,
           aspectRatio: settings.aspectRatio,
-          cropMode: (settings.videoMode || project.videoMode) === "streamer" ? "split" : "fill",
+          cropMode: activeVideoMode === "streamer" ? "split" : "fill",
           splitRatio: 0.44,
-          splitDivider: (settings.videoMode || project.videoMode) !== "streamer",
+          splitDivider: activeVideoMode !== "streamer",
           colorGrade: autoApplyAiEdits
-            ? (settings.videoMode || project.videoMode) === "streamer"
+            ? activeVideoMode === "streamer"
               ? "speed-crisp"
               : "viral-hdr"
             : "none",
           sharpness: autoApplyAiEdits
-            ? (settings.videoMode || project.videoMode) === "streamer"
+            ? activeVideoMode === "streamer"
               ? 65
               : 35
             : 0,
-          ccBrightness: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 2 : 0,
-          ccContrast: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 10 : 0,
-          ccSaturation: (settings.videoMode || project.videoMode) === "streamer" && autoApplyAiEdits ? 12 : 0,
+          ccBrightness: activeVideoMode === "streamer" && autoApplyAiEdits ? 2 : 0,
+          ccContrast: activeVideoMode === "streamer" && autoApplyAiEdits ? 10 : 0,
+          ccSaturation: activeVideoMode === "streamer" && autoApplyAiEdits ? 12 : 0,
           beatPulse: autoApplyAiEdits,
-          impactShake: autoApplyAiEdits && (settings.videoMode || project.videoMode) === "streamer",
-          impactFlash: autoApplyAiEdits && (settings.videoMode || project.videoMode) === "streamer",
-          endingEffect: (settings.videoMode || project.videoMode) === "streamer" ? "busted" : "none",
-          endingEmoji: (settings.videoMode || project.videoMode) === "streamer" ? "😂" : "",
+          impactShake: autoApplyAiEdits && activeVideoMode === "streamer",
+          impactFlash: autoApplyAiEdits && activeVideoMode === "streamer",
+          endingEffect: activeVideoMode === "streamer" ? "busted" : "none",
+          endingEmoji: activeVideoMode === "streamer" ? "😂" : "",
           captionStyle: autoApplyAiEdits
-            ? (settings.videoMode || project.videoMode) === "streamer"
+            ? activeVideoMode === "streamer"
               ? "speed-viral"
               : "hormozi"
             : "none",
-          captionAnimation: (settings.videoMode || project.videoMode) === "streamer" ? "blur-slam" : "word-pop",
+          captionAnimation: isGamingHookWorkflow ? "none" : activeVideoMode === "streamer" ? "blur-slam" : "word-pop",
           captionMode: "phrase",
           captionOffset: 0,
-          captionPosition: (settings.videoMode || project.videoMode) === "streamer" ? "middle" : "bottom",
+          captionPosition: activeVideoMode === "streamer" ? "middle" : "bottom",
           captionSize: "md",
           onScreenTextEnabled: autoApplyAiEdits,
           onScreenTextStyle: "white-box",
@@ -5206,6 +5435,12 @@ Instructions:
                 },
               ]
             : [],
+          gamingHookBanner: isGamingHookWorkflow
+            ? {
+                ...DEFAULT_GAMING_HOOK_BANNER,
+                enabled: true,
+              }
+            : undefined,
           sfxEnabled: autoApplyAiEdits && autoSfx,
           sfxCues: [],
           captions: [],
@@ -5221,9 +5456,11 @@ Instructions:
     // Refine each clip's subtitles, AI hook overlay & Auto-SFX cues sequentially to respect rate/quota limits
     const autoApplyAiEdits = settings.autoApplyAiEdits !== false;
     const autoSfx = settings.autoSfx !== false;
-    if (normalizedClips.length > 0 && autoApplyAiEdits) {
+    if (normalizedClips.length > 0 && (autoApplyAiEdits || isGamingHookWorkflow)) {
       onStage?.(
-        autoSfx
+        isGamingHookWorkflow
+          ? "Syncing speech timestamps for Gaming Hook clips..."
+          : autoSfx
           ? "Auto-adding AI subtitles, hook text & Auto-SFX..."
           : "Precision-syncing AI subtitles & hook text..."
       );
@@ -5258,7 +5495,7 @@ Instructions:
           }
         }
 
-        if (!quotaStopped) {
+        if (!quotaStopped && !isGamingHookWorkflow && autoApplyAiEdits) {
           try {
             const generatedHook = await generateOnScreenTextForClip(project, {
               startTime: clip.startTime,
@@ -5282,7 +5519,7 @@ Instructions:
           }
         }
 
-        if (!quotaStopped && autoSfx && !settings.autoEditStyle) {
+        if (!quotaStopped && !isGamingHookWorkflow && autoApplyAiEdits && autoSfx && !settings.autoEditStyle) {
           try {
             const cues = await generateAutoSfxForClip(project, {
               startTime: clip.startTime,
@@ -6678,7 +6915,7 @@ async function generateAutoSfxForClip(
     beatPulse?: boolean;
     impactShake?: boolean;
     intensity?: SfxIntensity;
-    videoMode?: "standard" | "streamer";
+    videoMode?: VideoMode;
     captions?: CaptionBeat[];
   }
 ): Promise<SfxCue[]> {
@@ -8824,8 +9061,7 @@ async function startServer() {
         filmstripPromises.set(id, bgFilmstrip);
       }
 
-      const videoMode: "standard" | "streamer" =
-        req.body?.videoMode === "streamer" ? "streamer" : "standard";
+      const videoMode: VideoMode = normalizeVideoMode(req.body?.videoMode);
 
       const { user: uploadUser } = resolveRequestAuth(req);
       const inferredMime = inferVideoMimeType(pending.filePath, pending.mimeType);
@@ -8886,8 +9122,7 @@ async function startServer() {
       const projWorkDir = path.join(WORK_DIR, id);
       const thumbCount = 8;
       await generateFilmstrip(req.file.path, projWorkDir, meta.duration, thumbCount);
-      const videoMode: "standard" | "streamer" =
-        req.body?.videoMode === "streamer" ? "streamer" : "standard";
+      const videoMode: VideoMode = normalizeVideoMode(req.body?.videoMode);
       const { user: uploadUser } = resolveRequestAuth(req);
       const inferredMime = inferVideoMimeType(req.file.path, req.file.mimetype);
 
@@ -8928,8 +9163,7 @@ async function startServer() {
 
   // Generates a real spoken-word sample video with Gemini TTS + FFmpeg (or FFmpeg offline fallback) so users can test immediately
   app.post("/api/videos/sample", async (req, res) => {
-    const videoMode: "standard" | "streamer" =
-      req.body?.videoMode === "streamer" ? "streamer" : "standard";
+    const videoMode: VideoMode = normalizeVideoMode(req.body?.videoMode);
     try {
       const id = `vid_${crypto.randomBytes(5).toString("hex")}`;
       const projWorkDir = path.join(WORK_DIR, id);
@@ -9077,53 +9311,66 @@ async function startServer() {
                 cropMode: videoMode === "streamer" ? "split" : "fill",
                 splitRatio: 0.44,
                 splitDivider: videoMode !== "streamer",
-                colorGrade: videoMode === "streamer" ? "speed-crisp" : "viral-hdr",
-                sharpness: videoMode === "streamer" ? 65 : 35,
+                colorGrade: videoMode === "gaming-hook" ? "none" : videoMode === "streamer" ? "speed-crisp" : "viral-hdr",
+                sharpness: videoMode === "gaming-hook" ? 0 : videoMode === "streamer" ? 65 : 35,
                 ccBrightness: videoMode === "streamer" ? 2 : 0,
                 ccContrast: videoMode === "streamer" ? 10 : 0,
                 ccSaturation: videoMode === "streamer" ? 12 : 0,
-                beatPulse: true,
+                beatPulse: videoMode !== "gaming-hook",
                 impactShake: videoMode === "streamer",
                 impactFlash: videoMode === "streamer",
                 endingEffect: videoMode === "streamer" ? "busted" : "none",
                 endingEmoji: videoMode === "streamer" ? "😂" : "",
-                captionStyle: videoMode === "streamer" ? "speed-viral" : "hormozi",
-                captionAnimation: videoMode === "streamer" ? "blur-slam" : "word-pop",
+                captionStyle: videoMode === "gaming-hook" ? "none" : videoMode === "streamer" ? "speed-viral" : "hormozi",
+                captionAnimation: videoMode === "gaming-hook" ? "none" : videoMode === "streamer" ? "blur-slam" : "word-pop",
                 captionMode: "phrase",
                 captionOffset: 0,
                 captionPosition: videoMode === "streamer" ? "middle" : "bottom",
                 captionSize: "md",
-                onScreenTextEnabled: true,
+                onScreenTextEnabled: videoMode !== "gaming-hook",
                 onScreenTextStyle: "white-box",
                 onScreenTextAnimation: "none",
                 onScreenTextPosition: "top",
                 onScreenTextX: 50,
                 onScreenTextY: 12,
-                onScreenTexts: [
-                  {
-                    id: `ost_demo_${Date.now()}`,
-                    text: "STOP LOSING VIEWERS IN 3s",
-                    start: 0,
-                    end: Math.min(clip1End, 4),
-                  },
-                ],
-                sfxEnabled: true,
-                sfxCues: [
-                  {
-                    id: `sfx_demo_1_${Date.now()}`,
-                    sfxId: "metal-gear-alert",
-                    time: 0.15,
-                    volume: 0.85,
-                    reason: "Opening hook attention sting",
-                  },
-                  {
-                    id: `sfx_demo_2_${Date.now()}`,
-                    sfxId: "shocked",
-                    time: Number(Math.min(clip1End - 0.35, 2.9).toFixed(2)),
-                    volume: 0.9,
-                    reason: "Payoff reveal accent",
-                  },
-                ],
+                onScreenTexts:
+                  videoMode === "gaming-hook"
+                    ? []
+                    : [
+                        {
+                          id: `ost_demo_${Date.now()}`,
+                          text: "STOP LOSING VIEWERS IN 3s",
+                          start: 0,
+                          end: Math.min(clip1End, 4),
+                        },
+                      ],
+                gamingHookBanner:
+                  videoMode === "gaming-hook"
+                    ? {
+                        ...DEFAULT_GAMING_HOOK_BANNER,
+                        enabled: true,
+                      }
+                    : undefined,
+                sfxEnabled: videoMode !== "gaming-hook",
+                sfxCues:
+                  videoMode === "gaming-hook"
+                    ? []
+                    : [
+                        {
+                          id: `sfx_demo_1_${Date.now()}`,
+                          sfxId: "metal-gear-alert",
+                          time: 0.15,
+                          volume: 0.85,
+                          reason: "Opening hook attention sting",
+                        },
+                        {
+                          id: `sfx_demo_2_${Date.now()}`,
+                          sfxId: "shocked",
+                          time: Number(Math.min(clip1End - 0.35, 2.9).toFixed(2)),
+                          volume: 0.9,
+                          reason: "Payoff reveal accent",
+                        },
+                      ],
                 captions: [
                   {
                     id: "cap_demo_1",
@@ -9294,12 +9541,10 @@ async function startServer() {
       return;
     }
 
-    const videoMode: "standard" | "streamer" =
-      req.body?.videoMode === "streamer"
-        ? "streamer"
-        : req.body?.videoMode === "standard"
-        ? "standard"
-        : project.videoMode || "standard";
+    const videoMode: VideoMode = normalizeVideoMode(
+      req.body?.videoMode,
+      project.videoMode || "standard"
+    );
     project.videoMode = videoMode;
 
     const rawAutoEditStyle = req.body?.autoEditStyle;
@@ -9612,8 +9857,10 @@ async function startServer() {
       res.status(404).json({ error: "Project not found." });
       return;
     }
-    const videoMode: "standard" | "streamer" =
-      req.body?.videoMode === "streamer" ? "streamer" : "standard";
+    const videoMode: VideoMode = normalizeVideoMode(
+      req.body?.videoMode,
+      project.videoMode || "standard"
+    );
     project.videoMode = videoMode;
     if (project.analysisSettings) {
       project.analysisSettings.videoMode = videoMode;
@@ -10509,6 +10756,7 @@ Rules:
       onScreenTextX,
       onScreenTextY,
       onScreenTexts = [],
+      gamingHookBanner,
       sfxEnabled = false,
       sfxVolume = 1,
       sfxCues = [],
@@ -10644,6 +10892,7 @@ Rules:
       onScreenTextX?: number;
       onScreenTextY?: number;
       onScreenTexts?: OnScreenTextItem[];
+      gamingHookBanner?: GamingHookBannerConfig;
       sfxEnabled?: boolean;
       sfxVolume?: number;
       sfxCues?: SfxCue[];
@@ -10703,6 +10952,9 @@ Rules:
       Boolean(onScreenTextEnabled) &&
       Array.isArray(onScreenTexts) &&
       onScreenTexts.some((t) => Boolean(t?.text?.trim()));
+    const resolvedHookBanner = resolveGamingHookBannerConfig(gamingHookBanner);
+    const hasHookBanner =
+      resolvedHookBanner.enabled && Boolean(resolvedHookBanner.text.trim());
     const hasEndingStamp = endingEffect && endingEffect !== "none" && clipDur >= 2.2;
     const hasPinnedTag = Boolean(pinnedTag && pinnedTag.trim());
     const hasTextWatermark = Boolean(
@@ -10739,7 +10991,7 @@ Rules:
     let assPath: string | null = null;
     let wmPath: string | null = null;
     try {
-      if (hasCaptions || hasOnScreen || hasEndingStamp || hasPinnedTag || hasTextWatermark) {
+      if (hasCaptions || hasOnScreen || hasHookBanner || hasEndingStamp || hasPinnedTag || hasTextWatermark) {
         const assContent = buildAssContent({
           outW,
           outH,
@@ -10761,6 +11013,7 @@ Rules:
           onScreenTextX: typeof onScreenTextX === "number" ? onScreenTextX : undefined,
           onScreenTextY: typeof onScreenTextY === "number" ? onScreenTextY : undefined,
           onScreenTexts,
+          gamingHookBanner: resolvedHookBanner,
           splitRatio: cropMode === "split" ? safeSplitRatio : undefined,
           endingEffect,
           endingEmoji,
@@ -10846,16 +11099,23 @@ Rules:
           fadeOutStart: number;
           fadeOutEnd: number;
         }> = [];
+        let beatCursor = 0;
         for (const beat of captions) {
           const adjStart = beat.start + capOffset;
           const adjEnd = beat.end + capOffset;
           if (adjEnd <= safeStart || adjStart >= safeEnd) continue;
+          const relS = Math.max(0, adjStart - safeStart);
+          const relE = Math.min(clipDur, adjEnd - safeStart);
+          if (relE - relS < 0.06) continue;
+          const beatOrder = beatCursor++;
+          const cgBeatCfg = resolveCinematicGlowBeatConfig(cinematicGlowConfig, beatOrder);
+          if (!cgBeatCfg.lightningGraphicEnabled) continue;
           const { line1, line2 } = splitBeatIntoTwoLines(beat);
           if (!line1 && !line2) continue;
           const metrics = computeCinematicGlowMetrics({
             width: outW,
             height: outH,
-            cfg: cgResolved,
+            cfg: cgBeatCfg,
             captionSize,
             line1,
             line2,
@@ -10866,7 +11126,7 @@ Rules:
             words: beat.words,
             l1Lines: metrics.l1Lines,
             l2Lines: metrics.l2Lines,
-            cfg: cgResolved,
+            cfg: cgBeatCfg,
           });
           const relStart = adjStart - safeStart;
           const sIn = relStart + tl.hammerStartSec;
@@ -10891,7 +11151,7 @@ Rules:
             fadeOutEnd: Math.max(sOut + 0.04, eOut),
           });
         }
-        return out.slice(0, 18);
+        return out.slice(0, 32);
       })();
 
       const useHammerOverlay = hammerWindows.length > 0;
@@ -10953,44 +11213,117 @@ Rules:
         cinematicSmokeBackdrop,
       });
       const fxChain = fxFilters.length > 0 ? `,${fxFilters.join(",")}` : "";
+      const hookDrawboxSuffix = (() => {
+        if (!hasHookBanner) return "";
+        const win = getGamingHookBannerWindow(resolvedHookBanner, clipDur);
+        if (win.end - win.start < 0.05) return "";
+        const ghMetrics = computeGamingHookBannerMetrics({
+          width: outW,
+          height: outH,
+          cfg: resolvedHookBanner,
+        });
+        const rawX = Math.round(ghMetrics.bannerX);
+        const rawY = Math.round(ghMetrics.bannerY);
+        const clipX = Math.max(0, Math.min(outW, rawX));
+        const clipY = Math.max(0, Math.min(outH, rawY));
+        const clipR = Math.max(0, Math.min(outW, rawX + Math.round(ghMetrics.bannerW)));
+        const clipB = Math.max(0, Math.min(outH, rawY + Math.round(ghMetrics.bannerH)));
+        const boxW = clipR - clipX;
+        const boxH = clipB - clipY;
+        if (boxW <= 0 || boxH <= 0) return "";
+        const bgHex = resolvedHookBanner.backgroundColor.replace(/^#/, "0x");
+        return `,drawbox=x=${clipX}:y=${clipY}:w=${boxW}:h=${boxH}:color=${bgHex}@1.0:t=fill:enable='between(t,${win.start.toFixed(3)},${win.end.toFixed(3)})'`;
+      })();
       const subSuffix = escapedAss
         ? `,ass='${escapedAss}'${escapedFontsDir ? `:fontsdir='${escapedFontsDir}'` : ""}`
         : "";
 
       const buildHammerOverlayStage = (inLabel: string, outLabel: string): string => {
         if (!useHammerOverlay || hammerInputIdx < 0) return "";
-        const refWin = hammerWindows[0];
-        const alphaTerms = hammerWindows.map((hw) => {
-          const inSpan = Math.max(0.04, hw.fadeInEnd - hw.fadeInStart);
-          const outSpan = Math.max(0.04, hw.fadeOutEnd - hw.fadeOutStart);
-          return `if(between(T\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,min(1\\,max(0\\,(T-${hw.fadeInStart.toFixed(3)})/${inSpan.toFixed(3)}))*min(1\\,max(0\\,(${hw.fadeOutEnd.toFixed(3)}-T)/${outSpan.toFixed(3)}))\\,0)`;
+        const uniqueSizes = Array.from(new Set(hammerWindows.map((hw) => hw.sizePx)));
+        if (uniqueSizes.length <= 1) {
+          const refWin = hammerWindows[0];
+          const alphaTerms = hammerWindows.map((hw) => {
+            const inSpan = Math.max(0.04, hw.fadeInEnd - hw.fadeInStart);
+            const outSpan = Math.max(0.04, hw.fadeOutEnd - hw.fadeOutStart);
+            return `if(between(T\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,min(1\\,max(0\\,(T-${hw.fadeInStart.toFixed(3)})/${inSpan.toFixed(3)}))*min(1\\,max(0\\,(${hw.fadeOutEnd.toFixed(3)}-T)/${outSpan.toFixed(3)}))\\,0)`;
+          });
+          const alphaExpr =
+            alphaTerms.length === 1 ? alphaTerms[0] : `min(1\\,${alphaTerms.join("+")})`;
+          const xTerms =
+            hammerWindows.length <= 1
+              ? `${refWin.x}`
+              : hammerWindows
+                  .slice(1)
+                  .reduce(
+                    (acc, hw) =>
+                      `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.x}\\,${acc})`,
+                    `${refWin.x}`
+                  );
+          const yTerms =
+            hammerWindows.length <= 1
+              ? `${refWin.y}`
+              : hammerWindows
+                  .slice(1)
+                  .reduce(
+                    (acc, hw) =>
+                      `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.y}\\,${acc})`,
+                    `${refWin.y}`
+                  );
+          const enableExpr = hammerWindows
+            .map((hw) => `between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})`)
+            .join("+");
+          return `;[${hammerInputIdx}:v]fps=${targetExportFps},setpts=PTS-STARTPTS,scale=${refWin.sizePx}:${refWin.sizePx},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${alphaExpr})'[hm_ov];[${inLabel}][hm_ov]overlay=x='${xTerms}':y='${yTerms}':enable='${enableExpr}':eof_action=pass,format=yuv420p[${outLabel}]`;
+        }
+
+        // Per-size hammer branches when beat lines wrap differently and change hammer scale
+        const splitLabels = uniqueSizes.map((_, i) => `[hm_src_${i}]`).join("");
+        const parts: string[] = [
+          `[${hammerInputIdx}:v]fps=${targetExportFps},setpts=PTS-STARTPTS,split=${uniqueSizes.length}${splitLabels}`,
+        ];
+        let prevStage = inLabel;
+        uniqueSizes.forEach((sz, idx) => {
+          const wins = hammerWindows.filter((hw) => hw.sizePx === sz);
+          const alphaTerms = wins.map((hw) => {
+            const inSpan = Math.max(0.04, hw.fadeInEnd - hw.fadeInStart);
+            const outSpan = Math.max(0.04, hw.fadeOutEnd - hw.fadeOutStart);
+            return `if(between(T\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,min(1\\,max(0\\,(T-${hw.fadeInStart.toFixed(3)})/${inSpan.toFixed(3)}))*min(1\\,max(0\\,(${hw.fadeOutEnd.toFixed(3)}-T)/${outSpan.toFixed(3)}))\\,0)`;
+          });
+          const alphaExpr =
+            alphaTerms.length === 1 ? alphaTerms[0] : `min(1\\,${alphaTerms.join("+")})`;
+          const xTerms =
+            wins.length <= 1
+              ? `${wins[0].x}`
+              : wins
+                  .slice(1)
+                  .reduce(
+                    (acc, hw) =>
+                      `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.x}\\,${acc})`,
+                    `${wins[0].x}`
+                  );
+          const yTerms =
+            wins.length <= 1
+              ? `${wins[0].y}`
+              : wins
+                  .slice(1)
+                  .reduce(
+                    (acc, hw) =>
+                      `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.y}\\,${acc})`,
+                    `${wins[0].y}`
+                  );
+          const enableExpr = wins
+            .map((hw) => `between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})`)
+            .join("+");
+          const nextStage = idx === uniqueSizes.length - 1 ? outLabel : `vhm_s_${idx}`;
+          parts.push(
+            `[hm_src_${idx}]scale=${sz}:${sz},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${alphaExpr})'[hm_ov_${idx}]`
+          );
+          parts.push(
+            `[${prevStage}][hm_ov_${idx}]overlay=x='${xTerms}':y='${yTerms}':enable='${enableExpr}':eof_action=pass,format=yuv420p[${nextStage}]`
+          );
+          prevStage = nextStage;
         });
-        const alphaExpr =
-          alphaTerms.length === 1 ? alphaTerms[0] : `min(1\\,${alphaTerms.join("+")})`;
-        const xTerms =
-          hammerWindows.length <= 1
-            ? `${refWin.x}`
-            : hammerWindows
-                .slice(1)
-                .reduce(
-                  (acc, hw) =>
-                    `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.x}\\,${acc})`,
-                  `${refWin.x}`
-                );
-        const yTerms =
-          hammerWindows.length <= 1
-            ? `${refWin.y}`
-            : hammerWindows
-                .slice(1)
-                .reduce(
-                  (acc, hw) =>
-                    `if(between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})\\,${hw.y}\\,${acc})`,
-                  `${refWin.y}`
-                );
-        const enableExpr = hammerWindows
-          .map((hw) => `between(t\\,${hw.fadeInStart.toFixed(3)}\\,${hw.fadeOutEnd.toFixed(3)})`)
-          .join("+");
-        return `;[${hammerInputIdx}:v]fps=${targetExportFps},setpts=PTS-STARTPTS,scale=${refWin.sizePx}:${refWin.sizePx},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(${alphaExpr})'[hm_ov];[${inLabel}][hm_ov]overlay=x='${xTerms}':y='${yTerms}':enable='${enableExpr}':eof_action=pass,format=yuv420p[${outLabel}]`;
+        return `;${parts.join(";")}`;
       };
 
       const applyWatermarkAndSubs = (baseChainWithOutLabel: string, baseLabel: string): string => {
@@ -11024,7 +11357,7 @@ Rules:
           chain = `${chain}${buildHammerOverlayStage(curLabel, "vhm")}`;
           curLabel = "vhm";
         }
-        return `${chain};[${curLabel}]format=yuv420p${subSuffix}[vout]`;
+        return `${chain};[${curLabel}]format=yuv420p${hookDrawboxSuffix}${subSuffix}[vout]`;
       };
 
       const targetExportFps = Math.round(clamp(project.fps || 30, 24, 60));
@@ -11103,8 +11436,12 @@ Rules:
         if (cropMode === "split") {
           const topH = even(clamp(outH * safeSplitRatio, 120, outH - 120));
           const botH = outH - topH;
-          const topCropFilter = computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop);
-          const botCropFilter = computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop);
+          const topCropFilter =
+            computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop) +
+            buildPaneZoomSuffix("top", outW, topH);
+          const botCropFilter =
+            computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop) +
+            buildPaneZoomSuffix("bottom", outW, botH);
           const dividerFilter =
             splitDivider !== false ? `,drawbox=x=0:y=${Math.max(0, topH - 3)}:w=${outW}:h=6:color=0x090D11@0.92:t=fill` : "";
           mainFramingChain = `[main_raw]split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}[vmain]`;
@@ -11112,7 +11449,16 @@ Rules:
           const { bgFilter, fgScale } = computeFitOverlayFilter(project.width, project.height, outW, outH);
           mainFramingChain = `[main_raw]split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vmain]`;
         } else {
-          const cropFilter = computeFillCropFilter(project.width, project.height, outW, outH, focusX);
+          const cropFilter = computeDynamicFillCropFilter({
+            srcW: project.width,
+            srcH: project.height,
+            outW,
+            outH,
+            defaultFocusX: focusX,
+            clipStart: safeStart,
+            clipDur,
+            aiEditDecisions,
+          });
           mainFramingChain = `[main_raw]${cropFilter}[vmain]`;
         }
 
@@ -11121,8 +11467,12 @@ Rules:
           const altRatio = clamp(Number(altFramingDecision.splitRatio ?? safeSplitRatio), 0.25, 0.75);
           const topH = even(clamp(outH * altRatio, 120, outH - 120));
           const botH = outH - topH;
-          const topCropFilter = computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop);
-          const botCropFilter = computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop);
+          const topCropFilter =
+            computeRegionCropFilter(project.width, project.height, outW, topH, splitTopCrop) +
+            buildPaneZoomSuffix("top", outW, topH);
+          const botCropFilter =
+            computeRegionCropFilter(project.width, project.height, outW, botH, splitBottomCrop) +
+            buildPaneZoomSuffix("bottom", outW, botH);
           const dividerFilter =
             splitDivider !== false ? `,drawbox=x=0:y=${Math.max(0, topH - 3)}:w=${outW}:h=6:color=0x090D11@0.92:t=fill` : "";
           altFramingChain = `[alt_raw]split=2[atop_src][abot_src];[atop_src]${topCropFilter}[atop];[abot_src]${botCropFilter}[abot];[atop][abot]vstack=inputs=2${dividerFilter}[valt]`;
@@ -11131,7 +11481,16 @@ Rules:
           altFramingChain = `[alt_raw]split=2[abg_src][afg_src];[abg_src]${bgFilter}[abg];[afg_src]${fgScale}[afg];[abg][afg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[valt]`;
         } else {
           const altFocusX = clamp(Number(altFramingDecision.targetX ?? focusX), 0, 1);
-          const altCropFilter = computeFillCropFilter(project.width, project.height, outW, outH, altFocusX);
+          const altFocusY = clamp(Number(altFramingDecision.targetY ?? 0.5), 0, 1);
+          const altCropFilter = computeFillCropFilter(
+            project.width,
+            project.height,
+            outW,
+            outH,
+            altFocusX,
+            "bicubic",
+            altFocusY
+          );
           altFramingChain = `[alt_raw]${altCropFilter}[valt]`;
         }
 
@@ -11139,7 +11498,7 @@ Rules:
         if (wmPath || useHammerOverlay) {
           videoFilterGraph = applyWatermarkAndSubs(`${compositeChain}[vbase]`, "vbase");
         } else {
-          videoFilterGraph = `${compositeChain}${subSuffix}[vout]`;
+          videoFilterGraph = `${compositeChain}${hookDrawboxSuffix}${subSuffix}[vout]`;
         }
       } else if (cropMode === "split") {
         const topH = even(clamp(outH * safeSplitRatio, 120, outH - 120));
@@ -11168,7 +11527,7 @@ Rules:
               "vbase"
             );
           } else {
-            videoFilterGraph = `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+            videoFilterGraph = `[0:v]${trim0},fps=${splitFps},${topCropFilter}[top];[1:v]trim=duration=${clipDur.toFixed(3)},setpts=PTS-STARTPTS,fps=${splitFps},${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${hookDrawboxSuffix}${subSuffix}[vout]`;
           }
         } else {
           const botCropFilter =
@@ -11180,7 +11539,7 @@ Rules:
               "vbase"
             );
           } else {
-            videoFilterGraph = `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${subSuffix}[vout]`;
+            videoFilterGraph = `[0:v]${trim0},split=2[top_src][bot_src];[top_src]${topCropFilter}[top];[bot_src]${botCropFilter}[bot];[top][bot]vstack=inputs=2${dividerFilter}${fxChain}${hookDrawboxSuffix}${subSuffix}[vout]`;
           }
         }
       } else if (cropMode === "fit") {
@@ -11196,23 +11555,26 @@ Rules:
             "vbase"
           );
         } else {
-          videoFilterGraph = `[0:v]${trim0},split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p${fxChain}${subSuffix}[vout]`;
+          videoFilterGraph = `[0:v]${trim0},split=2[bg_src][fg_src];[bg_src]${bgFilter}[bg];[fg_src]${fgScale}[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p${fxChain}${hookDrawboxSuffix}${subSuffix}[vout]`;
         }
       } else {
-        const cropFilter = computeFillCropFilter(
-          project.width,
-          project.height,
+        const cropFilter = computeDynamicFillCropFilter({
+          srcW: project.width,
+          srcH: project.height,
           outW,
           outH,
-          focusX
-        );
+          defaultFocusX: focusX,
+          clipStart: safeStart,
+          clipDur,
+          aiEditDecisions,
+        });
         if (wmPath || useHammerOverlay) {
           videoFilterGraph = applyWatermarkAndSubs(
             `[0:v]${trim0},${cropFilter}${fxChain}[vbase]`,
             "vbase"
           );
         } else {
-          simpleVfStr = `${trim0},${cropFilter}${fxChain}${subSuffix}`;
+          simpleVfStr = `${trim0},${cropFilter}${fxChain}${hookDrawboxSuffix}${subSuffix}`;
           if (activeSfxCues.length > 0) {
             videoFilterGraph = `[0:v]${simpleVfStr}[vout]`;
           } else {
@@ -11432,7 +11794,7 @@ Rules:
     res.json(job);
   });
 
-  const handleExportDownload = (req: express.Request, res: express.Response) => {
+  const handleExportDownload = (req: express.Request, res: express.Response, forceDownload = false) => {
     const safeName = path.basename(req.params.filename);
     const matchingExport = exportsList.find((e) => e.filename === safeName);
     if (matchingExport?.userId) {
@@ -11448,12 +11810,16 @@ Rules:
       return;
     }
     streamFileWithRange(req, res, filePath, "video/mp4", {
-      downloadName: req.query.download === "1" ? safeName : undefined,
+      downloadName: forceDownload || req.query.download === "1" ? safeName : undefined,
       cacheControl: "no-store",
     });
   };
-  app.head("/api/exports/:filename", handleExportDownload);
-  app.get("/api/exports/:filename", handleExportDownload);
+  app.head("/api/exports/download/:filename", (req, res) => handleExportDownload(req, res, true));
+  app.get("/api/exports/download/:filename", (req, res) => handleExportDownload(req, res, true));
+  app.head("/api/exports/preview/:filename", (req, res) => handleExportDownload(req, res, false));
+  app.get("/api/exports/preview/:filename", (req, res) => handleExportDownload(req, res, false));
+  app.head("/api/exports/:filename", (req, res) => handleExportDownload(req, res));
+  app.get("/api/exports/:filename", (req, res) => handleExportDownload(req, res));
 
   app.delete("/api/exports/:id", (req, res) => {
     const idx = exportsList.findIndex((e) => e.id === req.params.id);

@@ -8,7 +8,7 @@ import type {
   PodcastSpeakerCutoutConfig,
   PodcastSubtitleConfig,
   PodcastWatermarkConfig,
-} from '../types';
+} from '../types.ts';
 
 export const PODCAST_HIGHLIGHT_PRESETS: Array<{
   id: 'yellow' | 'green' | 'cyan';
@@ -122,6 +122,7 @@ export function createDefaultPodcastSubtitles(
     mainTextColor: '#FFFFFF',
     activeWordColor: '#FACC15',
     secondaryHighlightColor: '#22C55E',
+    dynamicWordColors: false,
     karaokeEnabled: true,
     highlightSpeed: 1.0,
     timingOffsetSec: 0,
@@ -603,6 +604,7 @@ export function evaluatePodcastKaraokeAtTime(params: {
   if (bucket.length > 0) phrases.push(bucket);
 
   // Pick the phrase active at evalTime
+  let activePhraseIdx = 0;
   let activePhrase = phrases[0];
   for (let i = 0; i < phrases.length; i++) {
     const p = phrases[i];
@@ -610,10 +612,12 @@ export function evaluatePodcastKaraokeAtTime(params: {
     const nextStart = phrases[i + 1]?.[0]?.start ?? p[p.length - 1].end + 0.12;
     if (evalTime >= pStart - 0.04 && evalTime < nextStart) {
       activePhrase = p;
+      activePhraseIdx = i;
       break;
     }
     if (evalTime >= pStart) {
       activePhrase = p;
+      activePhraseIdx = i;
     }
   }
 
@@ -650,6 +654,15 @@ export function evaluatePodcastKaraokeAtTime(params: {
     if (activeWordFlatIdx === -1) activeWordFlatIdx = 0;
   }
 
+  const turnIdx = Math.max(0, dialogue.findIndex((d) => d.id === activeTurn.id));
+  const dynamicCyclePalette = ['#FACC15', '#22C55E', '#22D3EE', '#A855F7', '#FB7185'];
+  const effActiveColor = cfg.dynamicWordColors
+    ? dynamicCyclePalette[(turnIdx + activePhraseIdx) % dynamicCyclePalette.length]
+    : cfg.activeWordColor;
+  const effSecondaryColor = cfg.dynamicWordColors
+    ? dynamicCyclePalette[(turnIdx + activePhraseIdx + 1) % dynamicCyclePalette.length]
+    : cfg.secondaryHighlightColor;
+
   let runningIdx = 0;
   const lines: PodcastKaraokeLineState[] = linesWords.map((lineArr) => ({
     words: lineArr.map((w) => {
@@ -660,11 +673,9 @@ export function evaluatePodcastKaraokeAtTime(params: {
       const cleanToken = w.word.replace(/[^a-z0-9']/gi, '').toLowerCase();
       const isEmphasis = Boolean(emphasisLower && cleanToken === emphasisLower);
       const highlightHex = isAct
-        ? isEmphasis && cfg.secondaryHighlightColor
-          ? cfg.activeWordColor
-          : cfg.activeWordColor
+        ? effActiveColor
         : isEmphasis && cfg.karaokeEnabled && isSpoken
-        ? cfg.secondaryHighlightColor
+        ? effSecondaryColor
         : cfg.mainTextColor;
       const scale =
         isAct && cfg.highlightAnimation === 'karaoke-pop'

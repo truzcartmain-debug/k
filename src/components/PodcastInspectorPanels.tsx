@@ -923,7 +923,7 @@ export const PodcastInspectorPanels: React.FC<PodcastInspectorPanelsProps> = ({
                   <label className="space-y-1 text-[11px] font-medium text-zinc-700">
                     <span>Shot Transition</span>
                     <select
-                      value={selectedShot.transition}
+                      value={selectedShot.transition === 'zoom-in' ? 'cut' : selectedShot.transition}
                       onChange={(e) =>
                         updateSelectedShot({
                           transition: e.target.value as PodcastShotSegment['transition'],
@@ -933,7 +933,6 @@ export const PodcastInspectorPanels: React.FC<PodcastInspectorPanelsProps> = ({
                     >
                       <option value="cut">Clean Hard Cut</option>
                       <option value="crossfade">Smooth Crossfade</option>
-                      <option value="zoom-in">Punch Zoom-In</option>
                     </select>
                   </label>
 
@@ -1241,15 +1240,16 @@ export const PodcastInspectorPanels: React.FC<PodcastInspectorPanelsProps> = ({
                 <span className="text-[11px] font-semibold text-zinc-900">
                   Active Word Highlight Color
                 </span>
-                <div className="flex items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   {PODCAST_HIGHLIGHT_PRESETS.map((p) => {
                     const active =
+                      !short.subtitles.dynamicWordColors &&
                       short.subtitles.activeWordColor.toUpperCase() === p.hex.toUpperCase();
                     return (
                       <button
                         key={p.id}
                         type="button"
-                        onClick={() => updateSub({ activeWordColor: p.hex })}
+                        onClick={() => updateSub({ activeWordColor: p.hex, dynamicWordColors: false })}
                         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
                           active
                             ? 'border-zinc-950 bg-zinc-950 text-white'
@@ -1264,6 +1264,26 @@ export const PodcastInspectorPanels: React.FC<PodcastInspectorPanelsProps> = ({
                       </button>
                     );
                   })}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateSub({ dynamicWordColors: !short.subtitles.dynamicWordColors })
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
+                      short.subtitles.dynamicWordColors
+                        ? 'border-zinc-950 bg-zinc-950 text-white'
+                        : 'border-zinc-200 bg-white text-zinc-800 hover:bg-zinc-100'
+                    }`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full border border-black/20"
+                      style={{
+                        background:
+                          'linear-gradient(135deg, #FACC15 0%, #22C55E 50%, #A855F7 100%)',
+                      }}
+                    />
+                    Mix Cycle
+                  </button>
                 </div>
               </div>
 
